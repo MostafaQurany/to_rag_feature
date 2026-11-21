@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.api.v1.utils import parse_uuid
 from src.core.database import get_db_session
 from src.core.security import TokenData, get_current_user
 from src.knowledge.chunker import chunker
@@ -57,7 +58,7 @@ async def index_raw_text(
 ) -> Any:
     """Directly index text snippet into pgvector for testing and immediate availability."""
     tenant_uuid = uuid.UUID(current_user.tenant_id)
-    file_uuid = uuid.UUID(file_id)
+    file_uuid = parse_uuid(file_id, "file_id")
     embedder = get_embedding_provider()
 
     vectors = await embedder.embed_texts([text_content])

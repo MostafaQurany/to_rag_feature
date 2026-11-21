@@ -1,78 +1,119 @@
-"""Database schema initialization and RLS policy setup."""
+"""Database schema initialization and RLS policy setup.
+
+This module is the single source of truth for the schema. It runs as the schema
+owner (``MIGRATION_DATABASE_URL``) and is idempotent. Run it with:
+
+    python -m src.storage.init_db
+
+The application itself connects as the non-superuser ``app_user`` role, for which
+Row-Level Security is enforced.
+"""
 
 import asyncio
 
 from sqlalchemy import text
 
 import src.storage.models  # noqa: F401
-from src.core.database import Base, engine
+from src.core.database import Base, admin_engine
+
+CURRENT_TENANT = "NULLIF(current_setting('app.current_tenant_id', true), '')::UUID"
+
+# Tables carrying a tenant_id column.
+TENANT_ID_TABLES = [
+    "users",
+    "import_jobs",
+    "document_files",
+    "schema_definitions",
+    "staging_records",
+    "entities",
+    "entity_corrections",
+    "document_chunks",
+]
+
+# Tables where FORCE RLS applies even to the table owner. `tenants` and `users` are
+# excluded so the owner-level pre-auth flow (register/login) keeps working.
+FORCE_RLS_TABLES = [t for t in TENANT_ID_TABLES if t != "users"]
+
+LEGACY_POLICIES = [
+    ("entities", "tenant_isolation_entities"),
+    ("staging_records", "tenant_isolation_staging"),
+    ("document_chunks", "tenant_isolation_chunks"),
+    ("import_jobs", "tenant_isolation_jobs"),
+    ("document_files", "tenant_isolation_files"),
+    ("schema_definitions", "tenant_isolation_schemas"),
+]
 
 
 async def init_database() -> None:
-    """Create all tables and enforce Row-Level Security policies."""
-    async with engine.begin() as conn:
-        # 1. Enable pgvector
+    """Create all tables, the app role, grants and Row-Level Security policies."""
+    db_name = admin_engine.url.database
+    async with admin_engine.begin() as conn:
+        # 1. pgvector
         await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))
 
-        # 2. Create tables
+        # 2. Tables
         await conn.run_sync(Base.metadata.create_all)
 
-        # 3. Create isolated application role if it doesn't exist
+        # 3. Non-superuser application role
         await conn.execute(text("""
             DO $$
             BEGIN
                 IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'app_user') THEN
-                    CREATE ROLE app_user WITH LOGIN PASSWORD 'app_secure_password' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+                    CREATE ROLE app_user WITH LOGIN PASSWORD 'app_secure_password'
+                        NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
                 END IF;
             END
             $$;
         """))
-
-        # 4. Grant privileges to app_user (executed individually for asyncpg)
-        await conn.execute(text("GRANT CONNECT ON DATABASE rag_platform_db TO app_user;"))
+        await conn.execute(text(f'GRANT CONNECT ON DATABASE "{db_name}" TO app_user;'))
         await conn.execute(text("GRANT USAGE ON SCHEMA public TO app_user;"))
-        await conn.execute(text("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_user;"))
-        await conn.execute(text("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_user;"))
+        await conn.execute(text(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_user;"
+        ))
+        await conn.execute(text(
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA public "
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_user;"
+        ))
 
-        # 5. Enable Row-Level Security on tenant-owned tables
-        tables = [
-            "tenants", "users", "import_jobs", "document_files",
-            "schema_definitions", "schema_fields", "staging_records",
-            "entities", "entity_corrections", "document_chunks"
-        ]
-        for t in tables:
-            await conn.execute(text(f"ALTER TABLE {t} ENABLE ROW LEVEL SECURITY;"))
+        # 4. Enable RLS
+        for table in ["tenants", "schema_fields", *TENANT_ID_TABLES]:
+            await conn.execute(text(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;"))
+        for table in FORCE_RLS_TABLES + ["schema_fields"]:
+            await conn.execute(text(f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY;"))
 
-        # Force RLS for critical operational tables
-        await conn.execute(text("ALTER TABLE entities FORCE ROW LEVEL SECURITY;"))
-        await conn.execute(text("ALTER TABLE staging_records FORCE ROW LEVEL SECURITY;"))
-        await conn.execute(text("ALTER TABLE document_chunks FORCE ROW LEVEL SECURITY;"))
+        # 5. Drop legacy RESTRICTIVE-only policies (they allowed no rows at all)
+        for table, policy in LEGACY_POLICIES:
+            await conn.execute(text(f"DROP POLICY IF EXISTS {policy} ON {table};"))
 
-        # 6. Apply RLS policies
-        rls_policies = [
-            ("entities", "tenant_isolation_entities"),
-            ("staging_records", "tenant_isolation_staging"),
-            ("document_chunks", "tenant_isolation_chunks"),
-            ("import_jobs", "tenant_isolation_jobs"),
-            ("document_files", "tenant_isolation_files"),
-            ("schema_definitions", "tenant_isolation_schemas"),
-        ]
-
-        for table, policy in rls_policies:
+        # 6. PERMISSIVE tenant isolation policies
+        for table in TENANT_ID_TABLES:
+            await conn.execute(text(f"DROP POLICY IF EXISTS tenant_isolation ON {table};"))
             await conn.execute(text(f"""
-                DO $$
-                BEGIN
-                    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = '{policy}' AND tablename = '{table}') THEN
-                        CREATE POLICY {policy} ON {table}
-                            AS RESTRICTIVE
-                            USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::UUID)
-                            WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::UUID);
-                    END IF;
-                END
-                $$;
+                CREATE POLICY tenant_isolation ON {table}
+                    USING (tenant_id = {CURRENT_TENANT})
+                    WITH CHECK (tenant_id = {CURRENT_TENANT});
             """))
 
-    print("[SUCCESS] All tables, indexes, and RLS policies initialized successfully.")
+        await conn.execute(text("DROP POLICY IF EXISTS tenant_isolation ON tenants;"))
+        await conn.execute(text(f"""
+            CREATE POLICY tenant_isolation ON tenants
+                USING (id = {CURRENT_TENANT})
+                WITH CHECK (id = {CURRENT_TENANT});
+        """))
+
+        # schema_fields has no tenant_id: isolate through its parent schema definition
+        await conn.execute(text("DROP POLICY IF EXISTS tenant_isolation ON schema_fields;"))
+        await conn.execute(text(f"""
+            CREATE POLICY tenant_isolation ON schema_fields
+                USING (EXISTS (
+                    SELECT 1 FROM schema_definitions d
+                    WHERE d.id = schema_fields.schema_id AND d.tenant_id = {CURRENT_TENANT}))
+                WITH CHECK (EXISTS (
+                    SELECT 1 FROM schema_definitions d
+                    WHERE d.id = schema_fields.schema_id AND d.tenant_id = {CURRENT_TENANT}));
+        """))
+
+    print("[SUCCESS] Tables, app_user role and RLS policies initialized.")
 
 
 if __name__ == "__main__":

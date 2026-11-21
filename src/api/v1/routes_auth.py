@@ -7,7 +7,7 @@ from pydantic import BaseModel, EmailStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core.database import get_db_session
+from src.core.database import get_admin_session
 from src.core.security import (
     TokenData,
     create_access_token,
@@ -46,7 +46,7 @@ class AuthResponse(BaseModel):
 @router.post("/register-tenant", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
 async def register_tenant(
     req: TenantRegisterRequest,
-    db: AsyncSession = Depends(get_db_session),
+    db: AsyncSession = Depends(get_admin_session),
 ) -> Any:
     """Register a new isolated company tenant and its primary administrator."""
     # Check if slug exists
@@ -96,28 +96,26 @@ async def register_tenant(
 @router.post("/login", response_model=AuthResponse)
 async def login(
     req: LoginRequest,
-    db: AsyncSession = Depends(get_db_session),
+    db: AsyncSession = Depends(get_admin_session),
 ) -> Any:
     """Authenticate a user within their company tenant and issue JWT token."""
     # Find tenant
     tenant_res = await db.execute(select(Tenant).where(Tenant.slug == req.tenant_slug))
     tenant = tenant_res.scalar_one_or_none()
-    if not tenant:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Company '{req.tenant_slug}' not found.",
-        )
+    invalid = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid company, email or password",
+    )
+    if not tenant or not tenant.is_active:
+        raise invalid
 
     # Find user
     user_res = await db.execute(
         select(User).where(User.tenant_id == tenant.id, User.email == req.email)
     )
     user = user_res.scalar_one_or_none()
-    if not user or not verify_password(req.password, user.hashed_password):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid email or password",
-        )
+    if not user or not user.is_active or not verify_password(req.password, user.hashed_password):
+        raise invalid
 
     token = create_access_token(
         data={

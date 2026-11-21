@@ -1,12 +1,14 @@
 """FastAPI Application Entrypoint."""
 
+import logging
+import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy import text
 
 from src.api.v1.routes_auth import router as auth_router
@@ -17,10 +19,13 @@ from src.api.v1.routes_staging import router as staging_router
 from src.core.config import settings
 from src.core.database import async_session_factory
 
+logger = logging.getLogger(__name__)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    # Startup tasks
+    # Startup: refuse unsafe configuration outside development/test
+    settings.validate_for_runtime()
     yield
     # Shutdown tasks
 
@@ -34,10 +39,10 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=settings.cors_origin_list,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 app.include_router(auth_router, prefix="/api/v1")
@@ -59,20 +64,52 @@ async def health_check() -> dict[str, str]:
     return {"status": "ok", "env": settings.app_env}
 
 
-@app.get("/readyz", tags=["Health"])
-async def readiness_check() -> dict[str, Any]:
-    """Readiness probe checking database and core service connectivity."""
-    db_status = "unhealthy"
+async def _check_database() -> bool:
     try:
         async with async_session_factory() as session:
             await session.execute(text("SELECT 1"))
-            db_status = "healthy"
-    except Exception as e:
-        db_status = f"unreachable: {str(e)}"
+        return True
+    except Exception:
+        logger.exception("readyz: database check failed")
+        return False
 
-    return {
-        "status": "ready" if db_status == "healthy" else "degraded",
-        "database": db_status,
+
+async def _check_redis() -> bool:
+    try:
+        from redis.asyncio import from_url
+
+        client = from_url(settings.redis_url)
+        try:
+            return bool(await client.ping())
+        finally:
+            await client.aclose()
+    except Exception:
+        logger.exception("readyz: redis check failed")
+        return False
+
+
+def _check_storage() -> bool:
+    try:
+        os.makedirs(settings.storage_local_dir, exist_ok=True)
+        return os.access(settings.storage_local_dir, os.W_OK)
+    except OSError:
+        logger.exception("readyz: storage check failed")
+        return False
+
+
+@app.get("/readyz", tags=["Health"])
+async def readiness_check() -> JSONResponse:
+    """Readiness probe: database, Redis and storage. HTTP 503 when any is down."""
+    checks: dict[str, Any] = {
+        "database": await _check_database(),
+        "redis": await _check_redis(),
+        "storage": _check_storage(),
+    }
+    ready = all(checks.values())
+    body = {
+        "status": "ready" if ready else "degraded",
+        "checks": {k: ("ok" if v else "failed") for k, v in checks.items()},
         "storage_backend": settings.storage_backend,
         "llm_provider": settings.llm_provider,
     }
+    return JSONResponse(status_code=200 if ready else 503, content=body)

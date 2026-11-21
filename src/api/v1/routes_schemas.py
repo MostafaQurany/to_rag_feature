@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from src.api.v1.utils import parse_uuid
 from src.core.database import get_db_session
 from src.core.security import TokenData, get_current_user
 from src.schemas.mapping_engine import MappingSuggestionPayload, mapping_engine
@@ -79,7 +80,7 @@ async def suggest_field_mapping(
 ) -> Any:
     """Analyze source headers against a target schema and return confidence-scored mappings."""
     tenant_uuid = uuid.UUID(current_user.tenant_id)
-    schema_uuid = uuid.UUID(req.schema_id)
+    schema_uuid = parse_uuid(req.schema_id, "schema_id")
 
     res = await db.execute(
         select(SchemaDefinition)

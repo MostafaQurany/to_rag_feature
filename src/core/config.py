@@ -2,6 +2,9 @@
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
+
+DEFAULT_JWT_SECRET = "dev-secret-key-change-in-production-for-jwt-signing"
 
 
 class Settings(BaseSettings):
@@ -12,9 +15,24 @@ class Settings(BaseSettings):
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
 
     # Database
+    # Application runtime connects as the non-superuser `app_user` so PostgreSQL
+    # Row-Level Security cannot be bypassed.
     database_url: str = Field(
+        default="postgresql+asyncpg://app_user:app_secure_password@127.0.0.1:5434/rag_platform_db",
+        alias="DATABASE_URL",
+    )
+    # Owner/superuser connection: schema creation and pre-auth flows (register/login) only.
+    migration_database_url: str = Field(
         default="postgresql+asyncpg://postgres:postgrespassword@127.0.0.1:5434/rag_platform_db",
-        alias="DATABASE_URL"
+        alias="MIGRATION_DATABASE_URL",
+    )
+
+    # Security
+    jwt_secret_key: str = Field(default=DEFAULT_JWT_SECRET, alias="JWT_SECRET_KEY")
+    jwt_algorithm: str = Field(default="HS256", alias="JWT_ALGORITHM")
+    jwt_expire_minutes: int = Field(default=60 * 24, alias="JWT_EXPIRE_MINUTES")
+    cors_origins: str = Field(
+        default="http://localhost:3000,http://127.0.0.1:3000", alias="CORS_ORIGINS"
     )
 
     # Storage
@@ -42,6 +60,28 @@ class Settings(BaseSettings):
     # Cost tracking
     enable_cost_tracking: bool = Field(default=True, alias="ENABLE_COST_TRACKING")
     max_monthly_tenant_budget_usd: float = Field(default=50.0, alias="MAX_MONTHLY_TENANT_BUDGET_USD")
+
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    def validate_for_runtime(self) -> None:
+        """Refuse unsafe configuration outside development/test."""
+        if self.app_env in ("development", "test"):
+            return
+        problems: list[str] = []
+        if self.jwt_secret_key == DEFAULT_JWT_SECRET or len(self.jwt_secret_key) < 32:
+            problems.append("JWT_SECRET_KEY must be set to a unique value of 32+ characters")
+        app_user = make_url(self.database_url).username
+        if app_user in (None, "postgres"):
+            problems.append("DATABASE_URL must use the non-superuser app role, not 'postgres'")
+        if self.embedding_provider == "mock":
+            problems.append("EMBEDDING_PROVIDER=mock is not allowed outside development/test")
+        if "*" in self.cors_origin_list:
+            problems.append("CORS_ORIGINS must list explicit origins, not '*'")
+        if problems:
+            raise RuntimeError("Unsafe configuration: " + "; ".join(problems))
 
 
 settings = Settings()

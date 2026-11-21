@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from src.api.v1.utils import parse_uuid
 from src.core.database import get_db_session
 from src.core.security import TokenData, get_current_user
 from src.storage.file_store import file_store
@@ -120,7 +121,7 @@ async def get_import_job(
 ) -> Any:
     """Retrieve detailed status and files for a specific job."""
     tenant_uuid = uuid.UUID(current_user.tenant_id)
-    job_uuid = uuid.UUID(job_id)
+    job_uuid = parse_uuid(job_id, "job_id")
 
     res = await db.execute(
         select(ImportJob)
@@ -161,7 +162,7 @@ async def upload_file_to_quarantine(
 ) -> Any:
     """Validate magic bytes and store file into tenant quarantine storage."""
     tenant_uuid = uuid.UUID(current_user.tenant_id)
-    job_uuid = uuid.UUID(job_id)
+    job_uuid = parse_uuid(job_id, "job_id")
 
     # Verify job belongs to tenant
     res = await db.execute(

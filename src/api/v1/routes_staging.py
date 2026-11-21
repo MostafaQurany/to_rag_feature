@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.api.v1.utils import parse_uuid as _parse_uuid
 from src.core.database import get_db_session
 from src.core.security import TokenData, get_current_user, require_roles
 from src.storage.models import StagingRecord
@@ -46,7 +47,7 @@ async def list_staging_records(
 ) -> Any:
     """Retrieve staging records for an import job."""
     tenant_uuid = uuid.UUID(current_user.tenant_id)
-    job_uuid = uuid.UUID(job_id)
+    job_uuid = _parse_uuid(job_id, "job_id")
 
     res = await db.execute(
         select(StagingRecord)
@@ -74,10 +75,12 @@ async def correct_staging_cell(
     job_id: str,
     record_id: str,
     req: EditStagingCellRequest,
-    current_user: TokenData = Depends(get_current_user),
+    current_user: TokenData = Depends(require_roles("ADMIN", "REVIEWER")),
     db: AsyncSession = Depends(get_db_session),
 ) -> Any:
     """Inline cell editing by human reviewer with audit logging."""
+    _parse_uuid(job_id, "job_id")
+    _parse_uuid(record_id, "record_id")
     try:
         updated = await approval_service.correct_staging_field(
             tenant_id=current_user.tenant_id,
@@ -108,6 +111,7 @@ async def approve_import_job(
     db: AsyncSession = Depends(get_db_session),
 ) -> Any:
     """Human Authorization Gate: Commit valid staging records into production tables."""
+    _parse_uuid(job_id, "job_id")
     try:
         count = await approval_service.commit_approved_job(
             tenant_id=current_user.tenant_id,
