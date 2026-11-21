@@ -1,0 +1,85 @@
+"""Unit tests for Phase 3: Classification and Extraction Engine."""
+
+import json
+
+import pytest
+
+from src.core.llm_provider import MockLLMProvider
+from src.extraction.classifier import DocumentClassifier
+from src.extraction.extractor import StructuredExtractionEngine
+from src.parsers.base import ParsedDocument, ParsedSection, ParsedTable
+
+
+@pytest.fixture
+def mock_spreadsheet_doc():
+    return ParsedDocument(
+        file_id="doc_xlsx_01",
+        file_name="customers.xlsx",
+        mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        tables=[ParsedTable(sheet_name="Sheet1", headers=["Name", "Amount"], rows=[])],
+    )
+
+
+@pytest.fixture
+def mock_arabic_contract_doc():
+    arabic_contract_text = """
+    عقد تمويل وتسهيل ائتماني رقم: LN-2026-0045
+    اسم المقترض: أحمد محمد إبراهيم
+    قيمة التمويل: 100,000 جنيه مصري
+    مدة السداد: 24 شهراً
+    تاريخ بداية العقد: 10 يناير 2026
+    """
+    return ParsedDocument(
+        file_id="doc_pdf_01",
+        file_name="loan_contract.pdf",
+        mime_type="application/pdf",
+        raw_text=arabic_contract_text,
+        sections=[ParsedSection(title="عقد تمويل", level=1, content=arabic_contract_text)],
+    )
+
+
+@pytest.mark.asyncio
+async def test_classifier_spreadsheet(mock_spreadsheet_doc):
+    classifier = DocumentClassifier()
+    result = await classifier.classify(mock_spreadsheet_doc)
+    assert result.document_type == "SPREADSHEET"
+    assert result.confidence >= 0.95
+    assert result.requires_human_confirmation is False
+
+
+@pytest.mark.asyncio
+async def test_classifier_contract_heuristics(mock_arabic_contract_doc):
+    classifier = DocumentClassifier()
+    result = await classifier.classify(mock_arabic_contract_doc)
+    assert result.document_type == "CONTRACT"
+    assert result.suggested_schema == "LoanContract"
+    assert result.confidence >= 0.90
+
+
+@pytest.mark.asyncio
+async def test_structured_extraction_zero_hallucination(mock_arabic_contract_doc):
+    # Simulate LLM extracting explicit fields and returning null for missing interest_rate
+    canned_llm_json = json.dumps({
+        "customer_name": {"value": "أحمد محمد إبراهيم", "evidence_quote": "اسم المقترض: أحمد محمد إبراهيم", "confidence": 0.98},
+        "contract_number": {"value": "LN-2026-0045", "evidence_quote": "عقد تمويل وتسهيل ائتماني رقم: LN-2026-0045", "confidence": 0.99},
+        "finance_amount": {"value": 100000, "evidence_quote": "قيمة التمويل: 100,000 جنيه مصري", "confidence": 0.95},
+        "interest_rate": {"value": None, "evidence_quote": None, "confidence": 0.0},
+    })
+    mock_llm = MockLLMProvider(canned_response=canned_llm_json)
+    extractor = StructuredExtractionEngine(llm_provider=mock_llm)
+
+    target_fields = ["customer_name", "contract_number", "finance_amount", "interest_rate"]
+    batch = await extractor.extract_from_contract_text(mock_arabic_contract_doc, target_fields)
+
+    assert batch.total_fields == 4
+    assert batch.missing_fields_count == 1  # interest_rate missing
+
+    record = batch.records[0]
+    assert record["customer_name"] == "أحمد محمد إبراهيم"
+    assert record["finance_amount"] == 100000
+    assert record["interest_rate"] is None  # Strict zero-hallucination
+
+    # Verify field review flag on missing field
+    interest_field = next(f for f in batch.fields if f.field_name == "interest_rate")
+    assert interest_field.requires_manual_review is True
+    assert interest_field.confidence == 0.0

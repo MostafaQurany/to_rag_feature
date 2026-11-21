@@ -1,0 +1,125 @@
+"""Staging review and Human Approval Router."""
+
+import uuid
+from typing import Any
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.database import get_db_session
+from src.core.security import TokenData, get_current_user, require_roles
+from src.storage.models import StagingRecord
+from src.validation.approval_workflow import approval_service
+
+router = APIRouter(prefix="/staging", tags=["Staging & Human Approval Studio"])
+
+
+class StagingRecordResponse(BaseModel):
+    id: str
+    row_index: int
+    raw_payload: dict[str, Any]
+    normalized_payload: dict[str, Any]
+    provenance_pointer: dict[str, Any]
+    validation_status: str
+    validation_errors: list[Any] | None
+
+
+class EditStagingCellRequest(BaseModel):
+    field_name: str
+    corrected_value: Any
+    reason: str | None = None
+
+
+class ApprovalResponse(BaseModel):
+    job_id: str
+    status: str
+    committed_entities_count: int
+    message: str
+
+
+@router.get("/{job_id}/records", response_model=list[StagingRecordResponse])
+async def list_staging_records(
+    job_id: str,
+    current_user: TokenData = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Retrieve staging records for an import job."""
+    tenant_uuid = uuid.UUID(current_user.tenant_id)
+    job_uuid = uuid.UUID(job_id)
+
+    res = await db.execute(
+        select(StagingRecord)
+        .where(StagingRecord.import_job_id == job_uuid, StagingRecord.tenant_id == tenant_uuid)
+        .order_by(StagingRecord.row_index.asc())
+    )
+    records = res.scalars().all()
+
+    return [
+        StagingRecordResponse(
+            id=str(r.id),
+            row_index=r.row_index,
+            raw_payload=r.raw_payload,
+            normalized_payload=r.normalized_payload,
+            provenance_pointer=r.provenance_pointer,
+            validation_status=r.validation_status,
+            validation_errors=r.validation_errors,
+        )
+        for r in records
+    ]
+
+
+@router.patch("/{job_id}/records/{record_id}", response_model=StagingRecordResponse)
+async def correct_staging_cell(
+    job_id: str,
+    record_id: str,
+    req: EditStagingCellRequest,
+    current_user: TokenData = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Inline cell editing by human reviewer with audit logging."""
+    try:
+        updated = await approval_service.correct_staging_field(
+            tenant_id=current_user.tenant_id,
+            record_id=record_id,
+            field_name=req.field_name,
+            corrected_value=req.corrected_value,
+            reviewer_user_id=current_user.user_id,
+            reason=req.reason,
+            db=db,
+        )
+        return StagingRecordResponse(
+            id=str(updated.id),
+            row_index=updated.row_index,
+            raw_payload=updated.raw_payload,
+            normalized_payload=updated.normalized_payload,
+            provenance_pointer=updated.provenance_pointer,
+            validation_status=updated.validation_status,
+            validation_errors=updated.validation_errors,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+
+
+@router.post("/{job_id}/approve", response_model=ApprovalResponse)
+async def approve_import_job(
+    job_id: str,
+    current_user: TokenData = Depends(require_roles("ADMIN", "REVIEWER")),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Human Authorization Gate: Commit valid staging records into production tables."""
+    try:
+        count = await approval_service.commit_approved_job(
+            tenant_id=current_user.tenant_id,
+            job_id=job_id,
+            authorizer_user_id=current_user.user_id,
+            db=db,
+        )
+        return ApprovalResponse(
+            job_id=job_id,
+            status="COMMITTED",
+            committed_entities_count=count,
+            message=f"Successfully approved and committed {count} records into production.",
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e

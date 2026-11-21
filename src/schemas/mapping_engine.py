@@ -1,0 +1,137 @@
+"""Schema Mapping Engine: Matches source file headers to target schema fields."""
+
+import json
+import re
+from typing import Any
+from pydantic import BaseModel, Field
+
+from src.core.llm_provider import BaseLLMProvider, get_llm_provider
+
+
+class ColumnMappingCandidate(BaseModel):
+    source_column: str
+    target_field: str | None
+    confidence: float = Field(ge=0.0, le=1.0)
+    is_ambiguous: bool = False
+    ambiguity_options: list[str] = Field(default_factory=list)
+    reasoning: str
+
+
+class MappingSuggestionPayload(BaseModel):
+    schema_id: str
+    schema_name: str
+    mappings: list[ColumnMappingCandidate]
+    overall_confidence: float
+    requires_user_disambiguation: bool
+
+
+# Canonical normalization map for Arabic & English business terms
+CANONICAL_SYNONYMS: dict[str, list[str]] = {
+    "customer_name": ["اسم العميل", "اسم المقترض", "العميل", "client name", "customer name", "client full name", "borrower name", "اسم المستفيد"],
+    "full_name": ["الاسم بالكامل", "اسم العميل", "full name", "client name", "customer full name"],
+    "contract_number": ["رقم العقد", "كود العقد", "معرف العقد", "contract no", "contract number", "loan number", "contract id", "رقم التمويل"],
+    "finance_amount": ["قيمة التمويل", "مبلغ التمويل", "مبلغ القرض", "قيمة القرض", "finance value", "loan amount", "finance amount", "credit limit", "المبلغ"],
+    "phone": ["رقم التليفون", "تليفون", "موبايل", "الهاتف", "رقم الموبايل", "phone", "mobile", "phone number", "customer mobile"],
+    "national_id": ["الرقم القومي", "رقم الهوية", "بطاقة الرقم القومي", "national id", "id number", "ssn", "civil id"],
+    "duration_months": ["مدة السداد", "المدة بالشهور", "عدد الشهور", "duration months", "tenor", "loan duration", "months"],
+    "start_date": ["تاريخ بداية العقد", "تاريخ البداية", "تاريخ التعاقد", "start date", "issue date", "contract date", "تاريخ المنح", "تاريخ الصرف", "disbursement date", "disbursement_date"],
+    "interest_rate": ["سعر الفائدة", "نسبة الفائدة", "الفائدة", "interest rate", "profit rate", "rate"],
+}
+
+AMBIGUOUS_COLUMNS: dict[str, list[str]] = {
+    "balance": ["outstanding_balance", "account_balance", "original_balance"],
+    "رصيد": ["outstanding_balance", "account_balance", "original_balance"],
+    "date": ["start_date", "end_date", "payment_date"],
+    "تاريخ": ["start_date", "end_date", "payment_date"],
+    "status": ["loan_status", "customer_status", "payment_status"],
+    "الحالة": ["loan_status", "customer_status", "payment_status"],
+}
+
+
+class SchemaMappingEngine:
+    def __init__(self, llm_provider: BaseLLMProvider | None = None):
+        self.llm = llm_provider or get_llm_provider()
+
+    def _clean_header(self, h: str) -> str:
+        return re.sub(r"[_\-\s]+", " ", h.strip().lower())
+
+    def match_columns_heuristic(
+        self, source_headers: list[str], target_fields: list[str]
+    ) -> list[ColumnMappingCandidate]:
+        """High-speed heuristic matching using normalized business dictionaries."""
+        results: list[ColumnMappingCandidate] = []
+
+        for src_h in source_headers:
+            cleaned_src = self._clean_header(src_h)
+
+            # Check ambiguity first
+            if cleaned_src in AMBIGUOUS_COLUMNS:
+                results.append(
+                    ColumnMappingCandidate(
+                        source_column=src_h,
+                        target_field=None,
+                        confidence=0.5,
+                        is_ambiguous=True,
+                        ambiguity_options=AMBIGUOUS_COLUMNS[cleaned_src],
+                        reasoning=f"Header '{src_h}' is ambiguous and can represent multiple metrics.",
+                    )
+                )
+                continue
+
+            matched_field: str | None = None
+            highest_conf = 0.0
+            reasoning = "No automatic match found."
+
+            # Direct exact match with target fields
+            for tf in target_fields:
+                cleaned_tf = self._clean_header(tf)
+                if cleaned_src == cleaned_tf:
+                    matched_field = tf
+                    highest_conf = 1.0
+                    reasoning = "Exact normalized name match."
+                    break
+
+                # Synonym match
+                synonyms = CANONICAL_SYNONYMS.get(tf, [])
+                if any(self._clean_header(s) == cleaned_src for s in synonyms):
+                    matched_field = tf
+                    highest_conf = 0.95
+                    reasoning = f"Matched known business synonym for '{tf}'."
+                    break
+
+            results.append(
+                ColumnMappingCandidate(
+                    source_column=src_h,
+                    target_field=matched_field,
+                    confidence=highest_conf,
+                    is_ambiguous=False,
+                    reasoning=reasoning,
+                )
+            )
+
+        return results
+
+    async def suggest_mappings(
+        self,
+        schema_id: str,
+        schema_name: str,
+        source_headers: list[str],
+        target_fields: list[str],
+    ) -> MappingSuggestionPayload:
+        """Produce mapping suggestions with confidence scores and ambiguity alerts."""
+        candidates = self.match_columns_heuristic(source_headers, target_fields)
+        ambiguous_found = any(c.is_ambiguous or c.confidence < 0.7 for c in candidates)
+        avg_conf = (
+            sum(c.confidence for c in candidates) / len(candidates) if candidates else 0.0
+        )
+
+        return MappingSuggestionPayload(
+            schema_id=schema_id,
+            schema_name=schema_name,
+            mappings=candidates,
+            overall_confidence=round(avg_conf, 2),
+            requires_user_disambiguation=ambiguous_found,
+        )
+
+
+mapping_engine = SchemaMappingEngine()

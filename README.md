@@ -1,0 +1,83 @@
+# Intelligent Data Onboarding & Knowledge Platform (Data Engine)
+
+منصة ذكية مستقلة متعددة المستأجرين (Multi-Tenant) لاستيعاب وفهم الملفات غير المنظمة (PDF, Excel, Word)، استخراج بياناتها المهيكلة بمطابقة ذكية للحقول (AI Schema Mapping)، فحص الجودة ومراجعتها بشرياً (Human-in-the-Loop)، وفهرستها للبحث الدلالي (Hybrid RAG عبر pgvector).
+
+---
+
+## 1. هنعمل إيه (What We Will Do)
+تحويل ملفات الشركات المتراكمة وغير المتجانسة إلى:
+1. **بيانات منظمة بدقة عالية (Structured Data)**: حفظها في PostgreSQL (جداول، أرقام، عملاء، عقود، معاملات) مع إمكانية التصدير والربط بـ API مع أنظمة خارجية (Loan System, ERP, CRM).
+2. **معرفة قابلة للبحث الدلالي (Searchable Knowledge)**: حفظ سياسات وعقود النصوص في `pgvector` للبحث الذكي واسترجاع الإجابات الموثقة بمصادرها الأصلية.
+3. **محرك مستقل ومرن (Domain-Agnostic Engine)**: لا يقتصر على القروض فقط، بل يدعم إنشاء Schemas ديناميكية لأي مجال (تمويل، عقارات، تجارة، موارد بشرية).
+
+---
+
+## 2. الشرح (System Architecture & Pipeline)
+
+### دورة حياة المستندات والبيانات
+```
+[Company Files: PDF / XLSX / DOCX]
+              │
+              ▼
+    [1. Secure File Upload & MinIO Storage]
+              │
+              ▼
+    [2. Async Task Queue (Workers)]
+              │
+              ▼
+    [3. Document Parsing Engine (Docling + OCR)]
+              │
+              ├───────────────────────────────┐
+              ▼                               ▼
+    [Unstructured Texts / Policies]    [Structured Tables / Rows]
+              │                               │
+              ▼                               ▼
+    [Semantic Chunking (512 tokens)]   [AI Type Detection & Schema Mapping]
+              │                               │
+              ▼                               ▼
+    [Embedding Generation]             [Validation Engine (Rules + AI Anomaly)]
+              │                               │
+              ▼                               ▼
+    [pgvector Indexing]                [Human Review & Approval Studio]
+              │                               │
+              ▼                               ▼
+    [AI Knowledge Search (RAG)]        [Verified PostgreSQL Relational Storage]
+              │                               │
+              └───────────────┬───────────────┘
+                              ▼
+        [External APIs & Webhooks: Loan System / ERP / CRM]
+```
+
+### واجهات النظام الخمس (5 Core Studios)
+1. **Dashboard**: متابعة المهام وحالات المعالجة ونسب الأخطاء.
+2. **Data Import Studio**: سحب وإفلات الملفات وبدء المهام غير المتزامنة.
+3. **Schema & Mapping Studio**: تعريف الحقول ومراجعة اقتراحات الذكاء الاصطناعي لربط الأعمدة.
+4. **Data Explorer**: فحص السجلات المعتمدة، البحث، الفرز، وتصدير Excel/CSV/JSON.
+5. **AI Knowledge Search**: نافذة محادثة ذكية واسترجاع هجين (Hybrid Search) مع إظهار أرقام الصفحات والمستند الأصلي.
+
+---
+
+## 3. القواعد (Rules)
+* **عزل الشركات (Tenant Isolation)**: فصل تام لملفات وبيانات واستعلامات كل شركة في التخزين وقاعدة البيانات.
+* **الحظر المطلق للهلوسة (Zero Hallucination)**: عند فقدان حقل أو غياب معلومة، يسجل `null` أو `missing` ويحال للمراجعة البشرية. يُمنع تخمين أرقام الفوائد أو المبالغ المالية.
+* **البوابة البشرية (Human Approval Gate)**: لا تدخل أي بيانات مالية أو حساسة إلى جداول التشغيل النهائية بدون موافقة صريحة من المستخدم.
+* **أمان المدخلات (OWASP & Prompt Injection Guard)**: فحص امتدادات ونوع الملفات (Magic Bytes)، والتعامل مع نصوص المستندات كبيانات غير موثوقة (Untrusted Data).
+
+---
+
+## 4. السكلز (Skills)
+معرفة ومبرمجة داخل `.agents/skills/`:
+* `doc-parsing-docling`: استخراج النصوص المعقدة والجداول من PDF, DOCX, XLSX بواسطة Docling.
+* `schema-field-mapping`: تحليل أسماء الأعمدة واقتراح الربط بالحقول النموذجية وحساب نسبة الثقة.
+* `data-quality-validation`: تطبيق الفحوصات القطعية (RegEx, Date logic, Numeric checks) وكشف الشك والتكرار.
+* `hybrid-retrieval-pgvector`: تنفيذ البحث الهجين (Full-text + pgvector Cosine) مع ذكر مصدر كل فقرة.
+
+---
+
+## 5. الـ Agents
+معرفة داخل مجلد `agents/`:
+* `orchestrator.md`: إدارة وتوجيه مهام المعالجة ومتابعة العمال غير المتزامنين.
+* `parser_agent.md`: تنفيذ قراءة الملفات واستخراج الجداول عبر Docling.
+* `mapping_agent.md`: استنتاج نوع المستند واقتراح الـ Field Mapping.
+* `validator_agent.md`: تدقيق جودة السجلات واكتشاف الأخطاء وتجهيز تقرير المراجعة.
+* `knowledge_agent.md`: تقطيع السياسات وفهرستها في pgvector والرد الموثق على الاستفسارات.

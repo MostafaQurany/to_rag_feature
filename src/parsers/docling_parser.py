@@ -1,0 +1,106 @@
+"""Docling 2.x Document Layout and Table Extraction Engine."""
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+from docling.datamodel.base_models import InputFormat
+from docling.document_converter import DocumentConverter
+
+from src.parsers.base import BaseDocumentParser, ParsedDocument, ParsedSection, ParsedTable
+
+
+class DoclingParser(BaseDocumentParser):
+    def __init__(self):
+        # Lazy initialization of converter
+        self._converter: DocumentConverter | None = None
+
+    def _get_converter(self) -> DocumentConverter:
+        if self._converter is None:
+            self._converter = DocumentConverter(
+                allowed_formats=[
+                    InputFormat.PDF,
+                    InputFormat.DOCX,
+                    InputFormat.XLSX,
+                    InputFormat.MD,
+                    InputFormat.HTML,
+                ]
+            )
+        return self._converter
+
+    async def parse(self, file_path: str, file_id: str, file_name: str) -> ParsedDocument:
+        """Execute layout analysis, OCR, and table extraction via Docling in a worker thread."""
+        loop = asyncio.get_event_loop()
+        converter = self._get_converter()
+
+        # Run CPU/GPU bound conversion in thread pool to prevent blocking event loop
+        conv_res = await loop.run_in_executor(None, converter.convert, file_path)
+        doc = conv_res.document
+
+        sections: list[ParsedSection] = []
+        tables: list[ParsedTable] = []
+
+        # 1. Extract markdown text representation
+        raw_markdown = doc.export_to_markdown()
+
+        # 2. Extract structured tables
+        for idx, table in enumerate(doc.tables):
+            df = table.export_to_dataframe()
+            headers = [str(c) for c in df.columns]
+            rows: list[dict[str, Any]] = df.to_dict(orient="records")
+
+            tables.append(
+                ParsedTable(
+                    sheet_name=f"Table_{idx + 1}",
+                    page_number=getattr(table, "page_no", 1),
+                    headers=headers,
+                    rows=rows,
+                    total_rows=len(rows),
+                    total_cols=len(headers),
+                )
+            )
+
+        # 3. Extract text sections with hierarchy
+        for item, _level in doc.iterate_items():
+            text_content = getattr(item, "text", "").strip()
+            if not text_content:
+                continue
+
+            page_no = getattr(item, "page_no", 1)
+            label = getattr(item, "label", "paragraph")
+
+            if label in ["title", "heading", "section_header"]:
+                sections.append(
+                    ParsedSection(
+                        title=text_content,
+                        level=1 if label == "title" else 2,
+                        page_number=page_no,
+                        content="",
+                    )
+                )
+            else:
+                if sections:
+                    sections[-1].content += f"\n{text_content}"
+                else:
+                    sections.append(
+                        ParsedSection(
+                            title="Introduction",
+                            level=1,
+                            page_number=page_no,
+                            content=text_content,
+                        )
+                    )
+
+        ext = file_name.split(".")[-1].lower()
+        mime_type = "application/pdf" if ext == "pdf" else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+        return ParsedDocument(
+            file_id=file_id,
+            file_name=file_name,
+            mime_type=mime_type,
+            total_pages=len(doc.pages) if hasattr(doc, "pages") and doc.pages else 1,
+            sections=sections,
+            tables=tables,
+            raw_text=raw_markdown,
+            metadata={"num_tables": len(tables), "num_sections": len(sections)},
+        )
