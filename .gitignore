@@ -15,6 +15,7 @@ data/indexes/*
 
 node_modules/
 .next/
+.next-share/
 .mypy_cache/
 .ruff_cache/
 *.log

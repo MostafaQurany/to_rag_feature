@@ -126,3 +126,19 @@ table accuracy on scanned/Arabic PDFs (needs a labelled set), and recall on real
 Known limits: only `.xlsx` flows through the staging wizard (PDF/DOCX are indexed via
 `/knowledge/files/{id}/index`), no Dockerfile for the API/worker (they run from the venv), and
 `/readyz` does not probe Ollama (see Settings for model reachability).
+
+## Sharing a demo through ngrok (one public URL)
+
+The browser must reach the UI and the API on the same origin, so the production build proxies `/api/v1/*` to the backend:
+
+```powershell
+cd frontend
+$env:API_PROXY_TARGET = "http://127.0.0.1:8000"   # backend, forwarded by Next rewrites
+$env:NEXT_PUBLIC_API_URL = ""                      # client uses relative /api/v1 URLs
+$env:NEXT_DIST_DIR = ".next-share"                 # keeps the dev server's .next untouched
+npm run build
+npx next start -p 3100 -H 127.0.0.1
+ngrok http 3100
+```
+
+Send the printed `https://...ngrok-free...` link. The first visit shows ngrok's interstitial page (one click). Anyone with the link can reach the login page and register a company, so stop the tunnel when the demo ends.
