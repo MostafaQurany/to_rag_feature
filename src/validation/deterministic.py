@@ -66,6 +66,11 @@ def status_from_errors(errors: list[dict[str, Any]]) -> str:
     return "VALID"
 
 
+def _plain_decimal(value: Decimal) -> str:
+    """Readable number: 0E-10 -> 0, 1.5000000000 -> 1.5."""
+    return format(value.normalize(), "f")
+
+
 def _is_blank(val: Any) -> bool:
     return val is None or (isinstance(val, str) and val.strip() == "")
 
@@ -185,7 +190,7 @@ class DeterministicValidator:
             errors.append(
                 self._error(
                     row_idx, sf, val, "OUT_OF_RANGE",
-                    f"Field '{sf.field_name}' must be at least {sf.min_value}.",
+                    f"Field '{sf.field_name}' must be at least {_plain_decimal(sf.min_value)}.",
                 )
             )
         elif dec < 0:
@@ -207,7 +212,7 @@ class DeterministicValidator:
                 return None, [
                     self._error(
                         row_idx, sf, val, "OUT_OF_RANGE",
-                        f"Field '{sf.field_name}' must be at least {sf.min_value}.",
+                        f"Field '{sf.field_name}' must be at least {_plain_decimal(sf.min_value)}.",
                     )
                 ]
             return int(dec), []

@@ -153,3 +153,12 @@ def test_min_value_rejects_negative_tenor_and_boundary_is_inclusive():
     assert v.validate_field(1, sf, "-3")[0] is None
     assert v.validate_field(1, sf, "0")[0] is None
     assert v.validate_field(1, sf, "1")[0] == 1
+
+
+def test_min_value_message_is_human_readable():
+    v = DeterministicValidator()
+    sf = _sf(data_type="NUMERIC", min_value=Decimal("0.0000000000"))
+    _, errs = v.validate_field(1, sf, "-200.00")
+    assert errs[0].message.endswith("must be at least 0.")
+    sf2 = _sf(data_type="INTEGER", min_value=Decimal("1.5000000000"))
+    assert "at least 1.5." in v.validate_field(1, sf2, "1")[1][0].message
