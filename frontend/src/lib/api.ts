@@ -206,10 +206,18 @@ export interface SheetAnalysis {
   preview_rows: Record<string, unknown>[];
 }
 
+export interface FormulaCell {
+  cell: string;
+  expression: string;
+  cached_value: string | null;
+}
+
 export interface JobAnalysis {
   file_id: string;
   file_name: string;
   sheets: SheetAnalysis[];
+  has_formulas: boolean;
+  formulas: FormulaCell[];
 }
 
 export const analyzeJob = (id: string) => apiFetch<JobAnalysis>(`/projects/jobs/${id}/analysis`);
@@ -273,7 +281,7 @@ export interface StagingRecord {
   raw_payload: Record<string, unknown>;
   normalized_payload: Record<string, unknown>;
   provenance_pointer: Record<string, unknown>;
-  validation_status: 'VALID' | 'WARNING' | 'CRITICAL_ERROR';
+  validation_status: 'VALID' | 'WARNING' | 'CRITICAL_ERROR' | 'EXCLUDED';
   validation_errors: ValidationIssue[] | null;
 }
 
@@ -290,6 +298,18 @@ export const correctRecord = (
   apiFetch<StagingRecord>(`/staging/${jobId}/records/${recordId}`, {
     method: 'PATCH',
     body: JSON.stringify({ field_name, corrected_value, reason }),
+  });
+
+export const excludeRecord = (jobId: string, recordId: string, reason: string) =>
+  apiFetch<StagingRecord>(`/staging/${jobId}/records/${recordId}/exclude`, {
+    method: 'POST',
+    body: JSON.stringify({ reason }),
+  });
+
+export const restoreRecord = (jobId: string, recordId: string, reason: string) =>
+  apiFetch<StagingRecord>(`/staging/${jobId}/records/${recordId}/restore`, {
+    method: 'POST',
+    body: JSON.stringify({ reason }),
   });
 
 export interface ApprovalResult {

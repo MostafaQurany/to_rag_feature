@@ -5,8 +5,10 @@ from collections.abc import Iterable
 from typing import Any
 
 from docling.datamodel.base_models import InputFormat
-from docling.document_converter import DocumentConverter
+from docling.datamodel.pipeline_options import PdfPipelineOptions
+from docling.document_converter import DocumentConverter, PdfFormatOption
 
+from src.core.config import settings
 from src.parsers.base import BaseDocumentParser, ParsedDocument, ParsedSection, ParsedTable
 
 
@@ -25,6 +27,30 @@ def _provenance(item: Any) -> tuple[int | None, dict[str, float] | None]:
         except (AttributeError, TypeError, ValueError):
             box = None
     return (int(page) if page is not None else None), box
+
+
+def _ocr_options() -> Any:
+    """OCR engine for scanned pages. EasyOCR reads Arabic; RapidOCR (Docling's default) does not."""
+    languages = [x.strip() for x in settings.ocr_languages.split(",") if x.strip()]
+    if settings.ocr_engine == "easyocr":
+        try:
+            import easyocr  # noqa: F401
+            from docling.datamodel.pipeline_options import EasyOcrOptions
+
+            return EasyOcrOptions(lang=languages)
+        except ImportError:
+            pass  # EasyOCR not installed: fall back to the default engine
+    from docling.datamodel.pipeline_options import RapidOcrOptions
+
+    return RapidOcrOptions()
+
+
+def _plain(value: Any) -> Any:
+    """Native, JSON-safe cell value (no numpy scalars, NaN becomes None)."""
+    if value is None or (isinstance(value, float) and value != value):
+        return None
+    item = getattr(value, "item", None)
+    return item() if callable(item) else value
 
 
 HEADING_LABELS = {"title", "heading", "section_header"}
@@ -83,6 +109,10 @@ class DoclingParser(BaseDocumentParser):
 
     def _get_converter(self) -> DocumentConverter:
         if self._converter is None:
+            pdf_options = PdfPipelineOptions()
+            pdf_options.do_ocr = True
+            pdf_options.images_scale = settings.docling_images_scale  # sharper pages -> better OCR
+            pdf_options.ocr_options = _ocr_options()
             self._converter = DocumentConverter(
                 allowed_formats=[
                     InputFormat.PDF,
@@ -90,7 +120,8 @@ class DoclingParser(BaseDocumentParser):
                     InputFormat.XLSX,
                     InputFormat.MD,
                     InputFormat.HTML,
-                ]
+                ],
+                format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=pdf_options)},
             )
         return self._converter
 
@@ -112,7 +143,10 @@ class DoclingParser(BaseDocumentParser):
         for idx, table in enumerate(doc.tables):
             df = table.export_to_dataframe()
             headers = [str(c) for c in df.columns]
-            rows: list[dict[str, Any]] = df.to_dict(orient="records")
+            rows: list[dict[str, Any]] = [
+                {str(k): _plain(v) for k, v in record.items()}
+                for record in df.to_dict(orient="records")
+            ]
 
             tables.append(
                 ParsedTable(

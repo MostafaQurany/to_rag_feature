@@ -98,14 +98,14 @@ class HybridRetriever:
                 await db.execute(
                     text("""
                         SELECT id, content, file_id, provenance,
-                               ts_rank(to_tsvector('simple', content),
+                               ts_rank(to_tsvector('simple', translate(content, '-_/.:|', '      ')),
                                        to_tsquery('simple', :tsquery)) AS rank
                         FROM document_chunks
                         WHERE tenant_id = :tenant_id
                           AND (:only_published = FALSE OR is_published = TRUE)
                           AND embedding_model = :model
                           AND embedding_dimension = :dim
-                          AND to_tsvector('simple', content) @@ to_tsquery('simple', :tsquery)
+                          AND to_tsvector('simple', translate(content, '-_/.:|', '      ')) @@ to_tsquery('simple', :tsquery)
                         ORDER BY rank DESC
                         LIMIT :limit
                     """),

@@ -2,6 +2,7 @@
 
 import uuid
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 from pgvector.sqlalchemy import Vector
@@ -11,6 +12,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     String,
     Text,
     UniqueConstraint,
@@ -135,6 +137,9 @@ class SchemaField(Base):
     scale: Mapped[int | None] = mapped_column(Integer, nullable=True)  # e.g., 4 for currency
     is_required: Mapped[bool] = mapped_column(Boolean, default=False)
     is_key: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    min_value: Mapped[Decimal | None] = mapped_column(Numeric(38, 10), nullable=True)
+    references_schema: Mapped[str | None] = mapped_column(String(100), nullable=True)  # schema name
+    references_field: Mapped[str | None] = mapped_column(String(100), nullable=True)  # its attribute
     validation_regex: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     schema_def: Mapped["SchemaDefinition"] = relationship("SchemaDefinition", back_populates="fields")

@@ -54,6 +54,9 @@ class Settings(BaseSettings):
     llm_model: str = Field(default="qwen2.5:3b", alias="LLM_MODEL")
     ollama_base_url: str = Field(default="http://127.0.0.1:11434", alias="OLLAMA_BASE_URL")
     openai_api_key: str | None = Field(default=None, alias="OPENAI_API_KEY")
+    ocr_engine: str = Field(default="easyocr", alias="OCR_ENGINE")  # easyocr | rapidocr
+    ocr_languages: str = Field(default="ar,en", alias="OCR_LANGUAGES")
+    docling_images_scale: float = Field(default=3.0, alias="DOCLING_IMAGES_SCALE")  # OCR render scale
     ollama_think: bool = Field(default=False, alias="OLLAMA_THINK")  # reasoning models: off = faster, deterministic
     ollama_num_ctx: int = Field(default=4096, alias="OLLAMA_NUM_CTX")
     ollama_read_timeout_s: float = Field(default=60.0, alias="OLLAMA_READ_TIMEOUT_S")

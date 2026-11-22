@@ -1,6 +1,7 @@
 """Dynamic Schema Registry: Manages tenant schemas and standard domain templates."""
 
 import uuid
+from decimal import Decimal
 
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -17,6 +18,9 @@ class SchemaFieldDTO(BaseModel):
     scale: int | None = None
     is_required: bool = False
     is_key: bool = False  # part of the business key used for matching/deduplication
+    min_value: Decimal | None = None  # inclusive lower bound for INTEGER/NUMERIC
+    references_schema: str | None = None  # value must exist in this schema's entities...
+    references_field: str | None = None  # ...under this attribute
     validation_regex: str | None = None
 
 
@@ -105,6 +109,9 @@ class SchemaRegistry:
                     scale=f.scale,
                     is_required=f.is_required,
                     is_key=f.is_key,
+                    min_value=f.min_value,
+                    references_schema=f.references_schema,
+                    references_field=f.references_field,
                     validation_regex=f.validation_regex,
                 )
                 db.add(s_field)
@@ -141,6 +148,9 @@ class SchemaRegistry:
                 scale=f.scale,
                 is_required=f.is_required,
                 is_key=f.is_key,
+                min_value=f.min_value,
+                references_schema=f.references_schema,
+                references_field=f.references_field,
                 validation_regex=f.validation_regex,
             )
             for f in res.scalars().all()

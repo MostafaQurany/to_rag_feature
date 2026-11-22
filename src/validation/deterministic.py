@@ -181,7 +181,14 @@ class DeterministicValidator:
                 ]
 
         errors: list[ValidationErrorDetail] = []
-        if dec < 0:
+        if sf.min_value is not None and dec < sf.min_value:
+            errors.append(
+                self._error(
+                    row_idx, sf, val, "OUT_OF_RANGE",
+                    f"Field '{sf.field_name}' must be at least {sf.min_value}.",
+                )
+            )
+        elif dec < 0:
             errors.append(
                 self._error(
                     row_idx, sf, val, "OUT_OF_RANGE", f"Field '{sf.field_name}' must not be negative."
@@ -196,6 +203,13 @@ class DeterministicValidator:
             dec = parse_decimal(val)
             if dec != dec.to_integral_value():
                 raise ValueError("not an integer")
+            if sf.min_value is not None and dec < sf.min_value:
+                return None, [
+                    self._error(
+                        row_idx, sf, val, "OUT_OF_RANGE",
+                        f"Field '{sf.field_name}' must be at least {sf.min_value}.",
+                    )
+                ]
             return int(dec), []
         except (InvalidOperation, ValueError):
             return None, [

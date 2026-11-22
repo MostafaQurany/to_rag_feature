@@ -159,3 +159,25 @@ def test_citations_are_limited_to_sources_the_answer_uses():
     assert select_cited("see [a.pdf: Page 2]", cites) == [cites[2]]
     assert select_cited("no citation given", cites) == [cites[0]]  # best-ranked only
     assert select_cited("x", []) == []
+
+
+def test_small_tables_stay_in_one_chunk_with_their_context():
+    from src.knowledge.chunker import chunker
+    from src.parsers.base import ParsedDocument, ParsedTable
+
+    small = ParsedTable(
+        page_number=1,
+        headers=["0", "1"],
+        rows=[{"0": "Customer Name", "1": "Layla"}, {"0": "Principal", "1": "120,000.00 EGP"}],
+    )
+    wide = ParsedTable(
+        page_number=2,
+        headers=["id", "v"],
+        rows=[{"id": str(i), "v": f"value {i}"} for i in range(40)],
+    )
+    doc = ParsedDocument(file_id="f", file_name="c.pdf", mime_type="application/pdf", tables=[small, wide])
+    chunks = chunker.chunk_document(doc)
+    first = chunks[0]
+    assert "Layla" in first.content and "120,000.00" in first.content  # value keeps its context
+    assert first.provenance["source_type"] == "table" and first.page_number == 1
+    assert len(chunks) == 1 + 40 and chunks[1].provenance["source_type"] == "table_row"

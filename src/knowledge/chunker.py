@@ -16,6 +16,9 @@ class TextChunk(BaseModel):
     provenance: dict[str, Any]  # {file_id, file_name, page_no, section_title}
 
 
+MAX_TABLE_ROWS_PER_CHUNK = 25
+
+
 class SemanticChunker:
     def __init__(self, target_chunk_size: int = 512, overlap_tokens: int = 50):
         self.chunk_size = target_chunk_size
@@ -76,6 +79,45 @@ class SemanticChunker:
                         )
                     )
                     chunk_idx += 1
+
+        # Tables: small ones stay together as ONE chunk so a value keeps its context (the contract,
+        # the customer); big ones are split per row ("header: value; ...").
+        for table in doc.tables:
+            lines: list[str] = []
+            for row in table.rows:
+                visible = {
+                    str(k): v for k, v in row.items() if not str(k).startswith("_") and v not in (None, "")
+                }
+                if not visible:
+                    continue
+                if all(k.isdigit() for k in visible):  # header-less table: keep the cells as a line
+                    lines.append(" | ".join(str(v) for v in visible.values()))
+                else:
+                    lines.append("; ".join(f"{k}: {v}" for k, v in visible.items()))
+            if not lines:
+                continue
+
+            small = len(lines) <= MAX_TABLE_ROWS_PER_CHUNK and sum(len(x.split()) for x in lines) <= self.chunk_size
+            groups = [lines] if small else [[line] for line in lines]
+            for group in groups:
+                content = "\n".join(group)
+                chunks.append(
+                    TextChunk(
+                        chunk_index=chunk_idx,
+                        content=content,
+                        token_count=len(content.split()),
+                        section_title=table.sheet_name or "Table",
+                        page_number=table.page_number,
+                        provenance={
+                            "file_id": doc.file_id,
+                            "file_name": doc.file_name,
+                            "page_no": table.page_number,
+                            "section_title": table.sheet_name or "Table",
+                            "source_type": "table" if small else "table_row",
+                        },
+                    )
+                )
+                chunk_idx += 1
 
         return chunks
 

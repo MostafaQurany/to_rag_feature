@@ -180,6 +180,25 @@ async def publish_file_chunks(
     return IndexResponse(status="published", chunks=int(res.rowcount or 0), published=True)  # type: ignore[attr-defined]
 
 
+@router.post("/files/{file_id}/unpublish", response_model=IndexResponse)
+async def unpublish_file_chunks(
+    file_id: str,
+    current_user: TokenData = Depends(require_roles(*REVIEW_ROLES)),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Revoke a file: its chunks stop being returned by search but are kept."""
+    file_row = await _get_file(db, current_user, file_id)
+    res = await db.execute(
+        update(DocumentChunk)
+        .where(
+            DocumentChunk.file_id == file_row.id,
+            DocumentChunk.tenant_id == uuid.UUID(current_user.tenant_id),
+        )
+        .values(is_published=False)
+    )
+    return IndexResponse(status="unpublished", chunks=int(res.rowcount or 0), published=False)  # type: ignore[attr-defined]
+
+
 @router.delete("/files/{file_id}", status_code=status.HTTP_200_OK)
 async def delete_file_and_chunks(
     file_id: str,

@@ -2,6 +2,8 @@
 
 import datetime
 import math
+import re
+import zipfile
 from collections.abc import Generator, Iterator
 from decimal import Decimal
 from typing import Any
@@ -9,6 +11,9 @@ from typing import Any
 import openpyxl
 
 from src.parsers.base import BaseDocumentParser, ParsedDocument, ParsedTable
+
+# <f>, <f t=...> and namespace-prefixed forms such as <x:f>
+_FORMULA_TAG = re.compile(rb"<(?:[A-Za-z0-9_]+:)?f[\s>/]")
 
 
 def _is_empty_cell(val: Any) -> bool:
@@ -77,6 +82,56 @@ class ExcelStreamParser(BaseDocumentParser):
             row_dict[name] = self._normalize_cell_value(cell_val)
         return row_dict
 
+    @staticmethod
+    def has_formulas(file_path: str) -> bool:
+        """True if any worksheet XML contains a formula element (zip scan, nothing is evaluated)."""
+        try:
+            with zipfile.ZipFile(file_path) as zf:
+                for name in zf.namelist():
+                    if not name.startswith("xl/worksheets/sheet"):
+                        continue
+                    with zf.open(name) as fh:
+                        tail = b""
+                        while chunk := fh.read(1024 * 1024):
+                            window = tail + chunk
+                            if _FORMULA_TAG.search(window):
+                                return True
+                            tail = window[-8:]
+        except zipfile.BadZipFile:
+            return False
+        return False
+
+    def read_formulas(
+        self, file_path: str, sheet_name: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """Formula expressions next to their cached (Excel-calculated) values. Never evaluates."""
+        wb_f = openpyxl.load_workbook(file_path, read_only=True, data_only=False)
+        wb_v = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
+        found: list[dict[str, Any]] = []
+        try:
+            sheet_f = wb_f[sheet_name] if sheet_name and sheet_name in wb_f.sheetnames else wb_f.active
+            sheet_v = wb_v[sheet_f.title]
+            for row_f, row_v in zip(
+                sheet_f.iter_rows(), sheet_v.iter_rows(), strict=False
+            ):
+                for cell_f, cell_v in zip(row_f, row_v, strict=False):
+                    expr = cell_f.value
+                    if isinstance(expr, str) and expr.startswith("="):
+                        cached = self._normalize_cell_value(cell_v.value)
+                        found.append(
+                            {
+                                "cell": cell_f.coordinate,
+                                "expression": expr,
+                                "cached_value": None if cached is None else str(cached),
+                            }
+                        )
+                        if len(found) >= limit:
+                            return found
+            return found
+        finally:
+            wb_f.close()
+            wb_v.close()
+
     def read_headers(self, file_path: str, sheet_name: str | None = None) -> list[str]:
         """Return the header names of a sheet (first non-empty row)."""
         wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
@@ -90,17 +145,43 @@ class ExcelStreamParser(BaseDocumentParser):
             wb.close()
 
     def stream_rows(
-        self, file_path: str, sheet_name: str | None = None
+        self, file_path: str, sheet_name: str | None = None, with_formulas: bool = False
     ) -> Generator[list[dict[str, Any]], None, None]:
-        """Yield batches of rows to prevent memory ballooning under 100k+ rows."""
+        """Yield batches of rows to prevent memory ballooning under 100k+ rows.
+
+        With ``with_formulas`` each row that has formula cells carries ``_formulas``
+        ({header: expression}); values are always the cached results, never evaluated.
+        """
         wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
+        wb_f = openpyxl.load_workbook(file_path, read_only=True, data_only=False) if with_formulas else None
         try:
             sheet = wb[sheet_name] if sheet_name and sheet_name in wb.sheetnames else wb.active
+            formula_rows: Iterator[Any] = iter(())
+            if wb_f is not None:
+                formula_rows = self._iter_sheet(wb_f[sheet.title])
+            pending_formula = next(formula_rows, None)
             batch: list[dict[str, Any]] = []
             for row_idx, headers, row, is_header in self._iter_sheet(sheet):
+                formula_item = None
+                if wb_f is not None:
+                    # Align by row number: a never-calculated formula row can look empty in the
+                    # value pass but not in the formula pass.
+                    while pending_formula is not None and pending_formula[0] < row_idx:
+                        pending_formula = next(formula_rows, None)
+                    if pending_formula is not None and pending_formula[0] == row_idx:
+                        formula_item = pending_formula
                 if is_header:
                     continue
-                batch.append(self._row_to_dict(row_idx, sheet.title, headers, row))
+                row_dict = self._row_to_dict(row_idx, sheet.title, headers, row)
+                if formula_item is not None:
+                    formulas = {
+                        (headers[i] if i < len(headers) else f"col_{i}"): v
+                        for i, v in enumerate(formula_item[2])
+                        if isinstance(v, str) and v.startswith("=")
+                    }
+                    if formulas:
+                        row_dict["_formulas"] = formulas
+                batch.append(row_dict)
                 if len(batch) >= self.batch_size:
                     yield batch
                     batch = []
@@ -108,6 +189,8 @@ class ExcelStreamParser(BaseDocumentParser):
                 yield batch
         finally:
             wb.close()
+            if wb_f is not None:
+                wb_f.close()
 
     async def parse(self, file_path: str, file_id: str, file_name: str) -> ParsedDocument:
         """Async facade over :meth:`parse_sync` (use ``asyncio.to_thread`` for big files)."""

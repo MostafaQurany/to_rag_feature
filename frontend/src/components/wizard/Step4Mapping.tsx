@@ -13,6 +13,8 @@ export default function Step4Mapping({
   onChange,
   unmappedRequired,
   targetFields,
+  ambiguous,
+  resolved,
 }: {
   schemas: SchemaInfo[];
   schemaId: string;
@@ -23,7 +25,10 @@ export default function Step4Mapping({
   onChange: (source: string, target: string) => void;
   unmappedRequired: string[];
   targetFields: SchemaField[];
+  ambiguous: Record<string, string[]>;
+  resolved: Set<string>;
 }) {
+  const pending = Object.keys(ambiguous).filter((h) => !resolved.has(h));
   return (
     <div className="space-y-4">
       <label className="text-xs font-semibold text-gray-600">
@@ -40,6 +45,13 @@ export default function Step4Mapping({
           ))}
         </select>
       </label>
+
+      {pending.length > 0 && (
+        <p role="alert" className="p-3 bg-amber-50 border border-amber-200 text-amber-900 rounded-lg text-xs">
+          Needs your decision: <b>{pending.join(', ')}</b> could mean several things. Pick the field each one
+          means, or choose “ignore column”. Nothing is guessed.
+        </p>
+      )}
 
       {unmappedRequired.length > 0 && (
         <p role="alert" className="p-3 bg-amber-50 border border-amber-200 text-amber-900 rounded-lg text-xs">
@@ -62,7 +74,14 @@ export default function Step4Mapping({
               const conf = confidence[h];
               return (
                 <tr key={h}>
-                  <td className="px-3 py-2 font-medium text-gray-800">{h}</td>
+                  <td className="px-3 py-2 font-medium text-gray-800">
+                    {h}
+                    {ambiguous[h] && !resolved.has(h) && (
+                      <span className="ml-2 px-1.5 py-0.5 bg-amber-100 text-amber-800 rounded text-[10px] font-semibold">
+                        ambiguous
+                      </span>
+                    )}
+                  </td>
                   <td className="px-3 py-2">
                     <select
                       value={target}
@@ -83,7 +102,13 @@ export default function Step4Mapping({
                     </select>
                   </td>
                   <td className="px-3 py-2 text-gray-500">
-                    {conf !== undefined ? `${Math.round(conf * 100)}%` : target ? 'manual' : 'no suggestion'}
+                    {ambiguous[h] && !resolved.has(h)
+                      ? `could be: ${ambiguous[h].join(', ')}`
+                      : conf !== undefined
+                      ? `${Math.round(conf * 100)}%`
+                      : target
+                      ? 'manual'
+                      : 'no suggestion'}
                   </td>
                 </tr>
               );

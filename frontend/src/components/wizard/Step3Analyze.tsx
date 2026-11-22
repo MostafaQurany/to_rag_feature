@@ -38,6 +38,20 @@ export default function Step3Analyze({
         </span>
       </div>
 
+      {analysis.has_formulas && (
+        <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 space-y-1">
+          <div className="font-semibold">
+            This workbook contains formulas. Values are the results Excel stored in the file; formulas are
+            never executed here.
+          </div>
+          {analysis.formulas.slice(0, 8).map((f) => (
+            <div key={f.cell} className="font-mono">
+              {f.cell}: {f.expression} → {f.cached_value ?? 'no stored value'}
+            </div>
+          ))}
+        </div>
+      )}
+
       {sheet.total_rows === 0 ? (
         <p className="p-4 bg-amber-50 border border-amber-200 text-amber-900 rounded-lg text-xs">
           This sheet has no data rows. Choose another sheet.

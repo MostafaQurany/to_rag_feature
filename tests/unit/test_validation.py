@@ -145,3 +145,11 @@ def test_ambiguous_date_is_warning_not_silent():
     assert norm == "2026-04-03" and errs[0].severity == "WARNING"
     norm, errs = DeterministicValidator().validate_field(1, _sf(data_type="DATE"), "25/04/2026")
     assert norm == "2026-04-25" and not errs
+
+
+def test_min_value_rejects_negative_tenor_and_boundary_is_inclusive():
+    v = DeterministicValidator()
+    sf = _sf(data_type="INTEGER", min_value=Decimal(1))
+    assert v.validate_field(1, sf, "-3")[0] is None
+    assert v.validate_field(1, sf, "0")[0] is None
+    assert v.validate_field(1, sf, "1")[0] == 1

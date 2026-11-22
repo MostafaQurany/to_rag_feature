@@ -169,3 +169,28 @@ async def test_approved_import_becomes_searchable_with_real_provenance() -> None
         result = await _query(client, t, "Nadia Hassan loan")
         assert result["is_grounded"] is True
         assert result["citations"][0]["file_name"] == "loans.xlsx"
+
+
+@pytest.mark.asyncio
+async def test_hyphenated_identifiers_match_by_keyword() -> None:
+    """'CN-A-2026-015' must match even though Postgres would tokenize it as '-2026' / '-015'."""
+    synthesizer.llm = MockLLMProvider("found [c.pdf]")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        t = await _register(client, "id")
+        file_id = await _upload_pdf(client, t, "contracts.pdf")
+        for text_content, page in (
+            ("Contract CN-A-2026-015 has a duration of 24 months.", 1),
+            ("General note about 2026 contracts and loans in general terms.", 2),
+            ("Contract CN-A-2026-014 has a duration of 12 months.", 3),
+        ):
+            await client.post(
+                "/api/v1/knowledge/index-text",
+                json={"file_id": file_id, "text_content": text_content, "page_number": page},
+                headers=t["headers"],
+            )
+        await client.post(f"/api/v1/knowledge/files/{file_id}/publish", headers=t["headers"])
+        async with tenant_context(t["tenant_id"]) as db:
+            from src.knowledge.hybrid_retriever import retriever
+
+            hits = await retriever.search("duration of CN-A-2026-015", t["tenant_id"], db, top_k=2)
+        assert hits[0].content.startswith("Contract CN-A-2026-015") and hits[0].keyword_hit

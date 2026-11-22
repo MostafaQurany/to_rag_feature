@@ -11,6 +11,8 @@ import {
   listSchemas,
   listStaging,
   processJob,
+  excludeRecord,
+  restoreRecord,
   rollbackJob,
   suggestMapping,
   uploadFile,
@@ -69,6 +71,8 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
   const [schemaId, setSchemaId] = useState('');
   const [mapping, setMapping] = useState<Record<string, string>>({});
   const [confidence, setConfidence] = useState<Record<string, number>>({});
+  const [ambiguous, setAmbiguous] = useState<Record<string, string[]>>({});
+  const [resolved, setResolved] = useState<Set<string>>(new Set());
 
   const [records, setRecords] = useState<StagingRecord[]>([]);
   const [hasAgreed, setHasAgreed] = useState(false);
@@ -139,7 +143,9 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
       const res = await suggestMapping(schema, headers);
       const next: Record<string, string> = {};
       const conf: Record<string, number> = {};
+      const amb: Record<string, string[]> = {};
       for (const m of res.mappings) {
+        if (m.is_ambiguous) amb[m.source_column] = m.ambiguity_options;
         if (m.target_field) {
           next[m.source_column] = m.target_field;
           conf[m.source_column] = m.confidence;
@@ -147,6 +153,8 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
       }
       setMapping(next);
       setConfidence(conf);
+      setAmbiguous(amb);
+      setResolved(new Set());
     },
     [],
   );
@@ -245,6 +253,19 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
       await refreshJob(job.id);
     });
 
+  const onExclude = async (recordId: string, excluded: boolean, reason: string): Promise<string | null> => {
+    if (!job) return 'No job.';
+    try {
+      const updated = excluded
+        ? await excludeRecord(job.id, recordId, reason)
+        : await restoreRecord(job.id, recordId, reason);
+      setRecords((prev) => prev.map((r) => (r.id === recordId ? updated : r)));
+      return null;
+    } catch (err) {
+      return message(err);
+    }
+  };
+
   const onRollback = () =>
     run(async () => {
       if (!job) return;
@@ -277,6 +298,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
     (step !== 7 || hasAgreed) &&
     !(step === 2 && !(job && job.files.length)) &&
     !(step === 4 && unmappedRequired.length > 0) &&
+    !(step === 4 && Object.keys(ambiguous).some((h) => !resolved.has(h))) &&
     !(step === 5 && criticalCount > 0);
 
   return (
@@ -351,19 +373,22 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
               headers={currentSheet.headers}
               mapping={mapping}
               confidence={confidence}
-              onChange={(src, target) =>
+              ambiguous={ambiguous}
+              resolved={resolved}
+              onChange={(src, target) => {
+                setResolved((s) => new Set(s).add(src));
                 setMapping((m) => {
                   const copy = { ...m };
                   if (target) copy[src] = target;
                   else delete copy[src];
                   return copy;
-                })
-              }
+                });
+              }}
               unmappedRequired={unmappedRequired}
               targetFields={currentSchema?.fields ?? []}
             />
           )}
-          {step === 5 && <Step5Validate records={records} onCellEdit={onCellEdit} quality={job?.quality ?? null} />}
+          {step === 5 && <Step5Validate records={records} onCellEdit={onCellEdit} onExclude={onExclude} quality={job?.quality ?? null} />}
           {step === 6 && (
             <Step6Preview
               total={records.length}

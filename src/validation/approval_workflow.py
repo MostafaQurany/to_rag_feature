@@ -134,6 +134,61 @@ class ApprovalWorkflowService:
         await db.refresh(record)
         return record
 
+    async def set_record_excluded(
+        self,
+        tenant_id: str,
+        job_id: str,
+        record_id: str,
+        reviewer_user_id: str,
+        excluded: bool,
+        reason: str,
+        db: AsyncSession,
+    ) -> StagingRecord:
+        """Exclude a staging record from the commit (or restore it). Always audited with a reason."""
+        tenant_uuid = uuid.UUID(tenant_id)
+        job = await self._get_job(db, tenant_uuid, uuid.UUID(job_id), lock=True)
+        if job.status != EDITABLE_JOB_STATUS:
+            raise JobStateError(
+                f"Job is '{job.status}'; records can only be excluded while it is in STAGING."
+            )
+        record = (
+            await db.execute(
+                select(StagingRecord)
+                .where(
+                    StagingRecord.id == uuid.UUID(record_id),
+                    StagingRecord.import_job_id == job.id,
+                    StagingRecord.tenant_id == tenant_uuid,
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if record is None:
+            raise RecordNotFoundError("Staging record not found.")
+
+        previous = record.validation_status
+        if excluded:
+            if previous == "EXCLUDED":
+                return record
+            record.validation_status = "EXCLUDED"
+        else:
+            if previous != "EXCLUDED":
+                return record
+            record.validation_status = status_from_errors(record.validation_errors or [])
+        db.add(
+            EntityCorrection(
+                tenant_id=tenant_uuid,
+                staging_record_id=record.id,
+                field_name="__excluded__" if excluded else "__restored__",
+                original_extracted_value=previous,
+                corrected_value=record.validation_status,
+                reviewer_user_id=uuid.UUID(reviewer_user_id),
+                reason=reason,
+            )
+        )
+        await db.commit()
+        await db.refresh(record)
+        return record
+
     async def commit_approved_job(
         self,
         tenant_id: str,
@@ -174,7 +229,8 @@ class ApprovalWorkflowService:
             )
             .order_by(StagingRecord.row_index.asc())
         )
-        records = list(res_staging.scalars().all())
+        all_records = list(res_staging.scalars().all())
+        records = [r for r in all_records if r.validation_status != "EXCLUDED"]
 
         if not records:
             raise JobStateError("Cannot approve an import job with no staging records.")

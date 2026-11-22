@@ -2,6 +2,7 @@
 
 import re
 import uuid
+from decimal import Decimal
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -33,6 +34,9 @@ class SchemaFieldSummary(BaseModel):
     scale: int | None = None
     is_key: bool = False
     validation_regex: str | None = None
+    min_value: Decimal | None = None
+    references_schema: str | None = None
+    references_field: str | None = None
 
 
 class SchemaResponse(BaseModel):
@@ -70,6 +74,9 @@ async def list_schemas(
                     scale=f.scale,
                     is_key=f.is_key,
                     validation_regex=f.validation_regex,
+                    min_value=f.min_value,
+                    references_schema=f.references_schema,
+                    references_field=f.references_field,
                 )
                 for f in s.fields
             ],
@@ -119,6 +126,9 @@ class SchemaFieldInput(BaseModel):
     precision: int | None = Field(default=None, ge=1, le=38)
     scale: int | None = Field(default=None, ge=0, le=18)
     validation_regex: str | None = Field(default=None, max_length=255)
+    min_value: Decimal | None = None
+    references_schema: str | None = Field(default=None, max_length=100)
+    references_field: str | None = Field(default=None, max_length=100)
 
 
 class CreateSchemaRequest(BaseModel):
@@ -151,6 +161,11 @@ async def create_schema(
                 raise HTTPException(
                     status_code=422, detail=f"'{f.field_name}': invalid regex ({exc})."
                 ) from exc
+        if (f.references_schema is None) != (f.references_field is None):
+            raise HTTPException(
+                status_code=422,
+                detail=f"'{f.field_name}': references_schema and references_field go together.",
+            )
         if f.is_key and not f.is_required:
             raise HTTPException(
                 status_code=422, detail=f"Key field '{f.field_name}' must also be required."
@@ -198,6 +213,9 @@ async def create_schema(
                 scale=f.scale,
                 is_key=f.is_key,
                 validation_regex=f.validation_regex,
+                min_value=f.min_value,
+                references_schema=f.references_schema,
+                references_field=f.references_field,
             )
             for f in created.fields
         ],

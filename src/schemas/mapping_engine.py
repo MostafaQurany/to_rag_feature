@@ -39,6 +39,9 @@ CANONICAL_SYNONYMS: dict[str, list[str]] = {
 
 AMBIGUOUS_COLUMNS: dict[str, list[str]] = {
     "balance": ["outstanding_balance", "account_balance", "original_balance"],
+    "value": ["finance_amount", "outstanding_balance", "transaction_value"],
+    "القيمة": ["finance_amount", "outstanding_balance", "transaction_value"],
+    "قيمة": ["finance_amount", "outstanding_balance", "transaction_value"],
     "رصيد": ["outstanding_balance", "account_balance", "original_balance"],
     "date": ["start_date", "end_date", "payment_date"],
     "تاريخ": ["start_date", "end_date", "payment_date"],

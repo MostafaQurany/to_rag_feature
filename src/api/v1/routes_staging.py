@@ -4,7 +4,7 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -231,3 +231,55 @@ async def rollback_import_job(
         restored=result.restored,
         message=f"Removed {result.removed} records and restored {result.restored} earlier versions.",
     )
+
+
+class ExcludeRequest(BaseModel):
+    reason: str = Field(min_length=3, max_length=500)
+
+
+async def _set_excluded(
+    job_id: str, record_id: str, excluded: bool, reason: str, current_user: TokenData, db: AsyncSession
+) -> StagingRecordResponse:
+    _parse_uuid(job_id, "job_id")
+    _parse_uuid(record_id, "record_id")
+    try:
+        rec = await approval_service.set_record_excluded(
+            current_user.tenant_id, job_id, record_id, current_user.user_id, excluded, reason, db
+        )
+    except RecordNotFoundError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+    except JobStateError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
+    return StagingRecordResponse(
+        id=str(rec.id),
+        row_index=rec.row_index,
+        raw_payload=rec.raw_payload,
+        normalized_payload=rec.normalized_payload,
+        provenance_pointer=rec.provenance_pointer,
+        validation_status=rec.validation_status,
+        validation_errors=rec.validation_errors,
+    )
+
+
+@router.post("/{job_id}/records/{record_id}/exclude", response_model=StagingRecordResponse)
+async def exclude_record(
+    job_id: str,
+    record_id: str,
+    req: ExcludeRequest,
+    current_user: TokenData = Depends(require_roles("ADMIN", "REVIEWER")),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Leave a record out of the commit (for example a confirmed duplicate). Audited."""
+    return await _set_excluded(job_id, record_id, True, req.reason, current_user, db)
+
+
+@router.post("/{job_id}/records/{record_id}/restore", response_model=StagingRecordResponse)
+async def restore_record(
+    job_id: str,
+    record_id: str,
+    req: ExcludeRequest,
+    current_user: TokenData = Depends(require_roles("ADMIN", "REVIEWER")),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Undo an exclusion; the record returns to the status its validation results imply."""
+    return await _set_excluded(job_id, record_id, False, req.reason, current_user, db)

@@ -7,6 +7,7 @@ const STATUS_STYLE: Record<string, string> = {
   VALID: 'bg-emerald-50 text-emerald-700',
   WARNING: 'bg-amber-50 text-amber-800',
   CRITICAL_ERROR: 'bg-red-50 text-red-700',
+  EXCLUDED: 'bg-gray-100 text-gray-500',
 };
 
 function cellText(v: unknown): string {
@@ -21,10 +22,12 @@ function rejectedValue(rec: StagingRecord, field: string): unknown {
 export default function Step5Validate({
   records,
   onCellEdit,
+  onExclude,
   quality,
 }: {
   records: StagingRecord[];
   onCellEdit: (recordId: string, field: string, value: string) => Promise<string | null>;
+  onExclude: (recordId: string, excluded: boolean, reason: string) => Promise<string | null>;
   quality: JobQuality | null;
 }) {
   const [editing, setEditing] = useState<{ id: string; field: string } | null>(null);
@@ -35,7 +38,8 @@ export default function Step5Validate({
   if (records.length === 0) return <p className="text-sm text-gray-500">No staged records.</p>;
 
   const fields = Object.keys(records[0].normalized_payload);
-  const shown = filter === 'ALL' ? records : records.filter((r) => r.validation_status !== 'VALID');
+  const shown = filter === 'ALL' ? records : records.filter((r) => r.validation_status !== 'VALID' && r.validation_status !== 'EXCLUDED');
+  const excludedCount = records.filter((r) => r.validation_status === 'EXCLUDED').length;
   const critical = records.filter((r) => r.validation_status === 'CRITICAL_ERROR').length;
   const warning = records.filter((r) => r.validation_status === 'WARNING').length;
 
@@ -62,6 +66,9 @@ export default function Step5Validate({
         <span className="px-2 py-1 rounded bg-gray-100 text-gray-700">{records.length} rows</span>
         <span className="px-2 py-1 rounded bg-red-50 text-red-700">{critical} blocking</span>
         <span className="px-2 py-1 rounded bg-amber-50 text-amber-800">{warning} warnings</span>
+        {excludedCount > 0 && (
+          <span className="px-2 py-1 rounded bg-gray-100 text-gray-600">{excludedCount} excluded</span>
+        )}
         {quality && (
           <span className="px-2 py-1 rounded bg-emerald-50 text-emerald-700">
             {quality.score_percent}% rows pass on import
@@ -115,6 +122,22 @@ export default function Step5Validate({
                         <span className={`px-2 py-0.5 rounded-full font-semibold ${STATUS_STYLE[rec.validation_status]}`}>
                           {rec.validation_status === 'CRITICAL_ERROR' ? 'BLOCKING' : rec.validation_status}
                         </span>
+                        <button
+                          onClick={async () => {
+                            const excluding = rec.validation_status !== 'EXCLUDED';
+                            const reason = window.prompt(
+                              excluding
+                                ? 'Why is this row left out of the import? (recorded in the audit trail)'
+                                : 'Why is this row being restored?',
+                            );
+                            if (!reason || reason.trim().length < 3) return;
+                            const err = await onExclude(rec.id, excluding, reason.trim());
+                            setCellError(err);
+                          }}
+                          className="ml-2 text-[11px] text-blue-700 hover:underline"
+                        >
+                          {rec.validation_status === 'EXCLUDED' ? 'restore' : 'exclude'}
+                        </button>
                       </td>
                       {fields.map((f) => {
                         const isEditing = editing?.id === rec.id && editing.field === f;

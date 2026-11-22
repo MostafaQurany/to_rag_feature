@@ -263,3 +263,36 @@ async def test_rollback_restores_previous_versions_and_blocks_when_superseded() 
         assert (await client.post(f"/api/v1/staging/{second}/rollback", headers=_auth(t))).status_code == 409
         assert (await client.post(f"/api/v1/staging/{first}/rollback", headers=_auth(t))).status_code == 200
         assert await _entity_count(t) == 0
+
+
+@pytest.mark.asyncio
+async def test_excluding_a_blocked_record_unblocks_approval_and_is_audited() -> None:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        t = await _register(client)
+        job_id = await _seed_job(t, [_row("LN-1"), _row("LN-2", amount="bad")])
+        bad = next(r for r in await _records(client, t, job_id) if r["validation_status"] == "CRITICAL_ERROR")
+        h = _auth(t)
+
+        assert (await client.post(f"/api/v1/staging/{job_id}/approve", headers=h)).status_code == 409
+        short = await client.post(
+            f"/api/v1/staging/{job_id}/records/{bad['id']}/exclude", json={"reason": "x"}, headers=h
+        )
+        assert short.status_code == 422  # a real reason is required
+        ex = await client.post(
+            f"/api/v1/staging/{job_id}/records/{bad['id']}/exclude",
+            json={"reason": "Confirmed duplicate row"},
+            headers=h,
+        )
+        assert ex.status_code == 200 and ex.json()["validation_status"] == "EXCLUDED"
+
+        ok = await client.post(f"/api/v1/staging/{job_id}/approve", headers=h)
+        assert ok.status_code == 200 and ok.json()["created"] == 1  # excluded row is not committed
+
+        async with tenant_context(t["tenant_id"]) as db:
+            from src.storage.models import EntityCorrection
+
+            audit = (
+                await db.execute(select(EntityCorrection).where(EntityCorrection.field_name == "__excluded__"))
+            ).scalars().all()
+        assert len(audit) == 1 and audit[0].reason == "Confirmed duplicate row"
+        assert audit[0].original_extracted_value == "CRITICAL_ERROR"

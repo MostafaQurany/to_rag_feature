@@ -101,3 +101,37 @@ def test_blank_first_row_duplicate_and_blank_headers(tmp_path):
     rows = next(parser.stream_rows(str(path)))
     assert rows[0]["name"] == "x" and rows[0]["name_2"] == "y" and rows[0]["col_2"] == "z"
     assert rows[0]["_row_index"] == 3
+
+
+def test_formulas_are_detected_and_reported_without_evaluation(tmp_path):
+    import zipfile
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Units", "Price", "Total"])
+    ws.append([2, 5, "=A2*B2"])
+    path = tmp_path / "f.xlsx"
+    wb.save(path)
+
+    parser = ExcelStreamParser()
+    assert parser.has_formulas(str(path))
+    found = parser.read_formulas(str(path))
+    assert found[0]["expression"] == "=A2*B2" and found[0]["cached_value"] is None  # never calculated
+
+    # namespace-prefixed XML (<x:f>) written by other tools is detected too
+    src = tmp_path / "ns.xlsx"
+    with zipfile.ZipFile(path) as zin, zipfile.ZipFile(src, "w") as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename.startswith("xl/worksheets/sheet"):
+                data = data.replace(b"<f>", b"<x:f>").replace(b"</f>", b"</x:f>")
+            zout.writestr(item, data)
+    assert parser.has_formulas(str(src))
+
+    rows = next(parser.stream_rows(str(path), with_formulas=True))
+    assert rows[0]["_formulas"] == {"Total": "=A2*B2"}
+    plain = tmp_path / "p.xlsx"
+    wb2 = openpyxl.Workbook()
+    wb2.active.append(["a"])
+    wb2.save(plain)
+    assert not parser.has_formulas(str(plain))

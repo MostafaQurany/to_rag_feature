@@ -239,6 +239,8 @@ class JobAnalysis(BaseModel):
     file_id: str
     file_name: str
     sheets: list[SheetAnalysis]
+    has_formulas: bool = False
+    formulas: list[dict[str, Any]] = []  # {cell, expression, cached_value}; never evaluated
 
 
 @router.get("/jobs/{job_id}/analysis", response_model=JobAnalysis)
@@ -254,7 +256,14 @@ async def analyze_job_file(
     doc = await asyncio.to_thread(
         ExcelStreamParser().parse_sync, local_file, str(file_row.id), file_row.file_name
     )
+    parser = ExcelStreamParser()
+    has_formulas = await asyncio.to_thread(parser.has_formulas, local_file)
+    formulas: list[dict[str, Any]] = []
+    if has_formulas:
+        formulas = await asyncio.to_thread(parser.read_formulas, local_file, None, 50)
     return JobAnalysis(
+        has_formulas=has_formulas,
+        formulas=formulas,
         file_id=str(file_row.id),
         file_name=file_row.file_name,
         sheets=[
