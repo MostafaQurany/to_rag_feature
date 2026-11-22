@@ -165,9 +165,11 @@ export default function KnowledgePage() {
                       className="inline-flex items-center gap-1.5 px-3 py-1 bg-blue-50 text-blue-700 border border-blue-200 rounded-full font-mono text-[11px]"
                     >
                       <span>📄 {c.file_name}</span>
-                      <span className="bg-blue-600 text-white text-[9px] px-1.5 rounded-full">
-                        صفحة {c.page_no}
-                      </span>
+                      {c.page_no !== undefined && (
+                        <span className="bg-blue-600 text-white text-[9px] px-1.5 rounded-full">
+                          صفحة {c.page_no}
+                        </span>
+                      )}
                     </span>
                   ))}
                 </div>

@@ -25,7 +25,7 @@ class ParsedTable(BaseModel):
 class ParsedSection(BaseModel):
     title: str
     level: int = 1
-    page_number: int = 1
+    page_number: int | None = None  # None = the source format carries no page info (e.g. DOCX)
     content: str
     bounding_box: dict[str, float] | None = None
 

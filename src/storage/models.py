@@ -65,6 +65,8 @@ class ImportJob(Base):
     import_mode: Mapped[str] = mapped_column(String(50), default="DELTA")  # FULL_SNAPSHOT or DELTA
     status: Mapped[str] = mapped_column(String(50), default="QUEUED")  # QUEUED, PARSING, MAPPING, VALIDATING, STAGING, APPROVED, COMMITTED, FAILED
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Confirmed import configuration: {schema_id, sheet_name, mapping, quality}
+    config: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)

@@ -10,6 +10,23 @@ from docling.document_converter import DocumentConverter
 from src.parsers.base import BaseDocumentParser, ParsedDocument, ParsedSection, ParsedTable
 
 
+def _provenance(item: Any) -> tuple[int | None, dict[str, float] | None]:
+    """Real page number and bounding box from Docling's ``prov`` list (None if absent)."""
+    prov = getattr(item, "prov", None) or []
+    if not prov:
+        return None, None
+    first = prov[0]
+    page = getattr(first, "page_no", None)
+    bbox = getattr(first, "bbox", None)
+    box: dict[str, float] | None = None
+    if bbox is not None:
+        try:
+            box = {"l": float(bbox.l), "t": float(bbox.t), "r": float(bbox.r), "b": float(bbox.b)}
+        except (AttributeError, TypeError, ValueError):
+            box = None
+    return (int(page) if page is not None else None), box
+
+
 class DoclingParser(BaseDocumentParser):
     def __init__(self):
         # Lazy initialization of converter
@@ -30,7 +47,7 @@ class DoclingParser(BaseDocumentParser):
 
     async def parse(self, file_path: str, file_id: str, file_name: str) -> ParsedDocument:
         """Execute layout analysis, OCR, and table extraction via Docling in a worker thread."""
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         converter = self._get_converter()
 
         # Run CPU/GPU bound conversion in thread pool to prevent blocking event loop
@@ -52,7 +69,7 @@ class DoclingParser(BaseDocumentParser):
             tables.append(
                 ParsedTable(
                     sheet_name=f"Table_{idx + 1}",
-                    page_number=getattr(table, "page_no", 1),
+                    page_number=_provenance(table)[0],
                     headers=headers,
                     rows=rows,
                     total_rows=len(rows),
@@ -66,7 +83,7 @@ class DoclingParser(BaseDocumentParser):
             if not text_content:
                 continue
 
-            page_no = getattr(item, "page_no", 1)
+            page_no, bbox = _provenance(item)
             label = getattr(item, "label", "paragraph")
 
             if label in ["title", "heading", "section_header"]:
@@ -76,6 +93,7 @@ class DoclingParser(BaseDocumentParser):
                         level=1 if label == "title" else 2,
                         page_number=page_no,
                         content="",
+                        bounding_box=bbox,
                     )
                 )
             else:
@@ -88,6 +106,7 @@ class DoclingParser(BaseDocumentParser):
                             level=1,
                             page_number=page_no,
                             content=text_content,
+                            bounding_box=bbox,
                         )
                     )
 

@@ -1,9 +1,10 @@
 """Import Projects and Quarantined File Upload Router."""
 
+import asyncio
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, UploadFile, status
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,8 +13,12 @@ from sqlalchemy.orm import selectinload
 from src.api.v1.utils import parse_uuid
 from src.core.database import get_db_session
 from src.core.security import TokenData, get_current_user
+from src.parsers.excel_streamer import ExcelStreamParser
+from src.pipeline.import_pipeline import SPREADSHEET_TYPE, run_import_pipeline
+from src.schemas.registry import schema_registry
 from src.storage.file_store import file_store
-from src.storage.models import DocumentFile, ImportJob
+from src.storage.models import DocumentFile, ImportJob, SchemaDefinition
+from src.validation.deterministic import json_safe
 
 router = APIRouter(prefix="/projects", tags=["Import Projects & File Intake"])
 
@@ -40,6 +45,7 @@ class ImportJobResponse(BaseModel):
     status: str
     error_message: str | None
     files: list[DocumentFileResponse]
+    quality: dict[str, Any] | None = None
 
 
 @router.post("/jobs", response_model=ImportJobResponse, status_code=status.HTTP_201_CREATED)
@@ -52,6 +58,11 @@ async def create_import_job(
     tenant_uuid = uuid.UUID(current_user.tenant_id)
     user_uuid = uuid.UUID(current_user.user_id)
 
+    if req.import_mode not in ("DELTA", "FULL_SNAPSHOT"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="import_mode must be DELTA or FULL_SNAPSHOT",
+        )
     job = ImportJob(
         tenant_id=tenant_uuid,
         title=req.title,
@@ -113,25 +124,22 @@ async def list_import_jobs(
     ]
 
 
-@router.get("/jobs/{job_id}", response_model=ImportJobResponse)
-async def get_import_job(
-    job_id: str,
-    current_user: TokenData = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> Any:
-    """Retrieve detailed status and files for a specific job."""
-    tenant_uuid = uuid.UUID(current_user.tenant_id)
-    job_uuid = parse_uuid(job_id, "job_id")
-
+async def _load_job(db: AsyncSession, current_user: TokenData, job_id: str) -> ImportJob:
     res = await db.execute(
         select(ImportJob)
         .options(selectinload(ImportJob.files))
-        .where(ImportJob.id == job_uuid, ImportJob.tenant_id == tenant_uuid)
+        .where(
+            ImportJob.id == parse_uuid(job_id, "job_id"),
+            ImportJob.tenant_id == uuid.UUID(current_user.tenant_id),
+        )
     )
     job = res.scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Import job not found")
+    return job
 
+
+def _job_response(job: ImportJob) -> ImportJobResponse:
     return ImportJobResponse(
         id=str(job.id),
         tenant_id=str(job.tenant_id),
@@ -150,7 +158,28 @@ async def get_import_job(
             )
             for f in job.files
         ],
+        quality=(job.config or {}).get("quality"),
     )
+
+
+def _spreadsheet_of(job: ImportJob) -> DocumentFile:
+    sheets = [f for f in job.files if f.detected_type == SPREADSHEET_TYPE]
+    if not sheets:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Upload an .xlsx spreadsheet to this job first.",
+        )
+    return sheets[0]
+
+
+@router.get("/jobs/{job_id}", response_model=ImportJobResponse)
+async def get_import_job(
+    job_id: str,
+    current_user: TokenData = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Retrieve detailed status and files for a specific job."""
+    return _job_response(await _load_job(db, current_user, job_id))
 
 
 @router.post("/jobs/{job_id}/upload", response_model=DocumentFileResponse, status_code=status.HTTP_201_CREATED)
@@ -160,32 +189,29 @@ async def upload_file_to_quarantine(
     current_user: TokenData = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> Any:
-    """Validate magic bytes and store file into tenant quarantine storage."""
-    tenant_uuid = uuid.UUID(current_user.tenant_id)
-    job_uuid = parse_uuid(job_id, "job_id")
+    """Verify (magic bytes, structure, size) and store a file in tenant quarantine."""
+    job = await _load_job(db, current_user, job_id)
+    if job.status not in ("QUEUED", "FAILED"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Job is '{job.status}'; files can only be added before processing.",
+        )
 
-    # Verify job belongs to tenant
-    res = await db.execute(
-        select(ImportJob).where(ImportJob.id == job_uuid, ImportJob.tenant_id == tenant_uuid)
-    )
-    job = res.scalar_one_or_none()
-    if not job:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Import job not found")
-
-    # Save to quarantine
     storage_path, sha256_hash, file_size, mime_type = await file_store.save_quarantined_file(
         tenant_id=current_user.tenant_id, upload_file=file
     )
 
+    name = file.filename or "unnamed_file"
     doc_file = DocumentFile(
-        tenant_id=tenant_uuid,
-        import_job_id=job_uuid,
-        file_name=file.filename or "unnamed_file",
+        tenant_id=uuid.UUID(current_user.tenant_id),
+        import_job_id=job.id,
+        file_name=name,
         file_size_bytes=file_size,
         mime_type=mime_type,
         storage_path=storage_path,
         sha256_hash=sha256_hash,
-        quarantine_status="CLEAN",
+        quarantine_status="CLEAN",  # all intake checks passed in save_quarantined_file
+        detected_type=SPREADSHEET_TYPE if name.lower().endswith(".xlsx") else "DOCUMENT",
     )
     db.add(doc_file)
     await db.commit()
@@ -199,3 +225,115 @@ async def upload_file_to_quarantine(
         quarantine_status=doc_file.quarantine_status,
         sha256_hash=doc_file.sha256_hash,
     )
+
+
+class SheetAnalysis(BaseModel):
+    sheet_name: str
+    headers: list[str]
+    total_rows: int
+    preview_rows: list[dict[str, Any]]
+
+
+class JobAnalysis(BaseModel):
+    file_id: str
+    file_name: str
+    sheets: list[SheetAnalysis]
+
+
+@router.get("/jobs/{job_id}/analysis", response_model=JobAnalysis)
+async def analyze_job_file(
+    job_id: str,
+    current_user: TokenData = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Read sheet names, headers, row counts and a short preview of the uploaded spreadsheet."""
+    job = await _load_job(db, current_user, job_id)
+    file_row = _spreadsheet_of(job)
+    doc = await asyncio.to_thread(
+        ExcelStreamParser().parse_sync, file_row.storage_path, str(file_row.id), file_row.file_name
+    )
+    return JobAnalysis(
+        file_id=str(file_row.id),
+        file_name=file_row.file_name,
+        sheets=[
+            SheetAnalysis(
+                sheet_name=t.sheet_name,
+                headers=t.headers,
+                total_rows=t.total_rows,
+                preview_rows=[json_safe(r) for r in t.rows[:5]],
+            )
+            for t in doc.tables
+        ],
+    )
+
+
+class ProcessJobRequest(BaseModel):
+    schema_id: str
+    mapping: dict[str, str]  # source column header -> target schema field
+    sheet_name: str | None = None
+
+
+@router.post("/jobs/{job_id}/process", response_model=ImportJobResponse, status_code=status.HTTP_202_ACCEPTED)
+async def process_job(
+    job_id: str,
+    req: ProcessJobRequest,
+    background_tasks: BackgroundTasks,
+    current_user: TokenData = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Confirm the column mapping and start parsing + validation into staging."""
+    job = await _load_job(db, current_user, job_id)
+    if job.status not in ("QUEUED", "FAILED"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Job is '{job.status}' and cannot be processed again.",
+        )
+    file_row = _spreadsheet_of(job)
+
+    schema_uuid = parse_uuid(req.schema_id, "schema_id")
+    schema_res = await db.execute(
+        select(SchemaDefinition).where(
+            SchemaDefinition.id == schema_uuid,
+            SchemaDefinition.tenant_id == uuid.UUID(current_user.tenant_id),
+        )
+    )
+    if schema_res.scalar_one_or_none() is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Schema not found.")
+    fields = await schema_registry.get_field_dtos(schema_uuid, db)
+    field_names = {f.field_name for f in fields}
+
+    headers = await asyncio.to_thread(
+        ExcelStreamParser().read_headers, file_row.storage_path, req.sheet_name
+    )
+    unknown_sources = [src for src in req.mapping if src not in headers]
+    unknown_targets = [t for t in req.mapping.values() if t not in field_names]
+    if unknown_sources or unknown_targets:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Unknown source columns {unknown_sources} or target fields {unknown_targets}.",
+        )
+    if len(set(req.mapping.values())) != len(req.mapping):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Two source columns are mapped to the same target field.",
+        )
+    unmapped_required = sorted(
+        f.field_name for f in fields if f.is_required and f.field_name not in req.mapping.values()
+    )
+    if unmapped_required:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Required fields are not mapped: {unmapped_required}.",
+        )
+
+    job.config = {
+        "schema_id": str(schema_uuid),
+        "sheet_name": req.sheet_name,
+        "mapping": req.mapping,
+    }
+    job.error_message = None
+    await db.commit()
+    await db.refresh(job, attribute_names=["files"])
+
+    background_tasks.add_task(run_import_pipeline, current_user.tenant_id, str(job.id))
+    return _job_response(job)

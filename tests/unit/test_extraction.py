@@ -83,3 +83,41 @@ async def test_structured_extraction_zero_hallucination(mock_arabic_contract_doc
     interest_field = next(f for f in batch.fields if f.field_name == "interest_rate")
     assert interest_field.requires_manual_review is True
     assert interest_field.confidence == 0.0
+
+
+def test_locate_evidence_uses_real_page_not_page_one():
+    from src.extraction.extractor import locate_evidence
+    from src.parsers.base import ParsedDocument, ParsedSection
+
+    doc = ParsedDocument(
+        file_id="f",
+        file_name="c.pdf",
+        mime_type="application/pdf",
+        sections=[
+            ParsedSection(title="Intro", page_number=1, content="General text."),
+            ParsedSection(
+                title="Fees",
+                page_number=7,
+                content="The   early settlement fee is 2%.",
+                bounding_box={"l": 1.0, "t": 2.0, "r": 3.0, "b": 4.0},
+            ),
+        ],
+    )
+    hit = locate_evidence(doc, "early settlement fee is 2%")
+    assert hit["located"] and hit["page_no"] == 7 and hit["bounding_box"]["r"] == 3.0
+    miss = locate_evidence(doc, "a quote the model made up")
+    assert miss["located"] is False and miss["page_no"] is None
+    assert locate_evidence(doc, None)["located"] is False
+
+
+def test_docling_provenance_reads_prov_list():
+    from types import SimpleNamespace
+
+    from src.parsers.docling_parser import _provenance
+
+    item = SimpleNamespace(
+        prov=[SimpleNamespace(page_no=5, bbox=SimpleNamespace(l=1, t=2, r=3, b=4))]
+    )
+    assert _provenance(item) == (5, {"l": 1.0, "t": 2.0, "r": 3.0, "b": 4.0})
+    assert _provenance(SimpleNamespace(prov=[])) == (None, None)
+    assert _provenance(SimpleNamespace()) == (None, None)

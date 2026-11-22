@@ -34,9 +34,13 @@ class AnswerSynthesizer:
         citations: list[dict[str, str | int]] = []
         for idx, c in enumerate(context_chunks, start=1):
             file_name = c.provenance.get("file_name", "Unknown File")
-            page_no = c.provenance.get("page_no", 1)
-            formatted_context += f"--- Source [{idx}]: {file_name} (Page {page_no}) ---\n{c.content}\n\n"
-            citations.append({"file_name": file_name, "page_no": page_no})
+            page_no = c.provenance.get("page_no")
+            page_label = f"Page {page_no}" if page_no is not None else "page not available"
+            formatted_context += f"--- Source [{idx}]: {file_name} ({page_label}) ---\n{c.content}\n\n"
+            citation: dict[str, str | int] = {"file_name": file_name}
+            if page_no is not None:
+                citation["page_no"] = page_no
+            citations.append(citation)
 
         prompt = f"""You are an enterprise knowledge assistant. Answer the user query based SOLELY on the excerpts below.
 RULES:

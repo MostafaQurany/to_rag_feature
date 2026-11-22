@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.schemas.registry import schema_registry
 from src.storage.models import Entity, EntityCorrection, ImportJob, StagingRecord
 from src.storage.versioning import commit_records
-from src.validation.deterministic import deterministic_validator, json_safe
+from src.validation.deterministic import deterministic_validator, json_safe, status_from_errors
 
 EDITABLE_JOB_STATUS = "STAGING"
 
@@ -41,14 +41,6 @@ class CommitResult:
     updated: int = 0
     unchanged: int = 0
     retired: int = 0
-
-
-def _status_from_errors(errors: list[dict[str, Any]]) -> str:
-    if any(e.get("severity") == "CRITICAL" for e in errors):
-        return "CRITICAL_ERROR"
-    if errors:
-        return "WARNING"
-    return "VALID"
 
 
 class ApprovalWorkflowService:
@@ -136,7 +128,7 @@ class ApprovalWorkflowService:
         ]
         remaining.extend(e.model_dump(mode="json") for e in field_errors)
         record.validation_errors = remaining or None
-        record.validation_status = _status_from_errors(remaining)
+        record.validation_status = status_from_errors(remaining)
 
         await db.commit()
         await db.refresh(record)

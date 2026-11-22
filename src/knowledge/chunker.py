@@ -12,7 +12,7 @@ class TextChunk(BaseModel):
     content: str
     token_count: int
     section_title: str
-    page_number: int
+    page_number: int | None
     provenance: dict[str, Any]  # {file_id, file_name, page_no, section_title}
 
 

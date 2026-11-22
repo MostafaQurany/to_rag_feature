@@ -68,7 +68,7 @@ export async function apiFetch<T>(
 
 export interface Citation {
   file_name: string;
-  page_no: number;
+  page_no?: number;
 }
 
 export interface CitedAnswer {

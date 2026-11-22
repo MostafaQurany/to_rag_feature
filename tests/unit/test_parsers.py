@@ -68,3 +68,36 @@ def test_parser_factory_selection():
 
     docx_parser = get_parser_for_file("company_policy.docx")
     assert isinstance(docx_parser, DoclingParser)
+
+
+def test_zero_only_and_boolean_rows_are_not_dropped(tmp_path):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["a", "b"])
+    ws.append([0, None])  # zero-only row must survive
+    ws.append([None, None])  # genuinely empty row is skipped
+    ws.append([True, False])  # bool must not crash Decimal()
+    path = tmp_path / "edge.xlsx"
+    wb.save(path)
+
+    rows = [r for batch in ExcelStreamParser().stream_rows(str(path)) for r in batch]
+    assert len(rows) == 2
+    assert rows[0]["a"] == Decimal("0")
+    assert rows[1]["a"] is True and rows[1]["b"] is False
+    assert rows[0]["_row_index"] == 2 and rows[1]["_row_index"] == 4
+
+
+def test_blank_first_row_duplicate_and_blank_headers(tmp_path):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append([None, None, None])
+    ws.append(["name", "name", None])
+    ws.append(["x", "y", "z"])
+    path = tmp_path / "hdr.xlsx"
+    wb.save(path)
+
+    parser = ExcelStreamParser()
+    assert parser.read_headers(str(path)) == ["name", "name_2", "col_2"]
+    rows = next(parser.stream_rows(str(path)))
+    assert rows[0]["name"] == "x" and rows[0]["name_2"] == "y" and rows[0]["col_2"] == "z"
+    assert rows[0]["_row_index"] == 3

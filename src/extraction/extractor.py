@@ -27,6 +27,26 @@ class ExtractionBatch(BaseModel):
     missing_fields_count: int = 0
 
 
+def _normalize_ws(text: str) -> str:
+    return " ".join(text.split()).lower()
+
+
+def locate_evidence(doc: ParsedDocument, quote: str | None) -> dict[str, Any]:
+    """Find which page/section really contains the evidence quote (None when not found)."""
+    if not quote or not quote.strip():
+        return {"page_no": None, "bounding_box": None, "section_title": None, "located": False}
+    needle = _normalize_ws(quote)
+    for sec in doc.sections:
+        if needle in _normalize_ws(sec.content) or needle in _normalize_ws(sec.title):
+            return {
+                "page_no": sec.page_number,
+                "bounding_box": sec.bounding_box,
+                "section_title": sec.title,
+                "located": True,
+            }
+    return {"page_no": None, "bounding_box": None, "section_title": None, "located": False}
+
+
 class StructuredExtractionEngine:
     def __init__(self, llm_provider: BaseLLMProvider | None = None):
         self.llm = llm_provider or get_llm_provider()
@@ -93,6 +113,9 @@ Document text:
                 is_missing = val is None or val == ""
                 if is_missing:
                     missing_count += 1
+                evidence = locate_evidence(doc, quote)
+                # A value whose quote cannot be found in the document is unverifiable
+                unverified = (not is_missing) and not evidence["located"]
 
                 extracted_fields.append(
                     ExtractedField(
@@ -102,10 +125,13 @@ Document text:
                         confidence=conf if not is_missing else 0.0,
                         provenance_pointer={
                             "file_id": doc.file_id,
-                            "page_no": 1,
                             "file_name": doc.file_name,
+                            "page_no": evidence["page_no"],
+                            "bounding_box": evidence["bounding_box"],
+                            "section_title": evidence["section_title"],
+                            "evidence_located": evidence["located"],
                         },
-                        requires_manual_review=is_missing,
+                        requires_manual_review=is_missing or unverified,
                     )
                 )
                 record_payload[field] = val
@@ -117,7 +143,7 @@ Document text:
                         field_name=field,
                         value=None,
                         confidence=0.0,
-                        provenance_pointer={"file_id": doc.file_id, "page_no": 1},
+                        provenance_pointer={"file_id": doc.file_id, "page_no": None, "evidence_located": False},
                         requires_manual_review=True,
                     )
                 )

@@ -57,6 +57,15 @@ def json_safe(value: Any) -> Any:
     return value
 
 
+def status_from_errors(errors: list[dict[str, Any]]) -> str:
+    """Staging record status from serialized validation errors."""
+    if any(e.get("severity") == "CRITICAL" for e in errors):
+        return "CRITICAL_ERROR"
+    if errors:
+        return "WARNING"
+    return "VALID"
+
+
 def _is_blank(val: Any) -> bool:
     return val is None or (isinstance(val, str) and val.strip() == "")
 

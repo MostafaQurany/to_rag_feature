@@ -58,6 +58,7 @@ async def init_database() -> None:
         await conn.execute(text(
             "ALTER TABLE schema_fields ADD COLUMN IF NOT EXISTS is_key BOOLEAN NOT NULL DEFAULT false;"
         ))
+        await conn.execute(text("ALTER TABLE import_jobs ADD COLUMN IF NOT EXISTS config JSONB;"))
         await conn.execute(text(
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_entity_key_version "
             "ON entities (tenant_id, schema_id, external_key, version) "
