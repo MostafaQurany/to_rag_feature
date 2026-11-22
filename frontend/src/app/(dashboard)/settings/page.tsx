@@ -5,7 +5,6 @@ import {
   ApiError,
   createWebhook,
   deleteWebhook,
-  getSession,
   getSystemStatus,
   listDeliveries,
   listWebhooks,
@@ -13,9 +12,10 @@ import {
   type Webhook,
   type WebhookDelivery,
 } from '@/lib/api';
+import { useSession } from '@/lib/session';
 
 export default function SettingsPage() {
-  const isAdmin = getSession()?.role === 'ADMIN';
+  const { isAdmin, hydrated } = useSession();
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [hooks, setHooks] = useState<Webhook[]>([]);
   const [deliveries, setDeliveries] = useState<WebhookDelivery[]>([]);
@@ -24,20 +24,42 @@ export default function SettingsPage() {
   const [newSecret, setNewSecret] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const fetchAll = useCallback(
+    () => Promise.all([getSystemStatus(), listWebhooks(), listDeliveries()]),
+    [],
+  );
+
   const load = useCallback(async () => {
     try {
-      const [s, h, d] = await Promise.all([getSystemStatus(), listWebhooks(), listDeliveries()]);
+      const [s, h, d] = await fetchAll();
       setStatus(s);
       setHooks(h);
       setDeliveries(d);
     } catch (e) {
       setError(e instanceof ApiError ? e.message : 'Failed to load settings.');
     }
-  }, []);
+  }, [fetchAll]);
 
   useEffect(() => {
-    if (isAdmin) void load();
-  }, [isAdmin, load]);
+    if (!isAdmin) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const [s, h, d] = await fetchAll();
+        if (cancelled) return;
+        setStatus(s);
+        setHooks(h);
+        setDeliveries(d);
+      } catch (e) {
+        if (!cancelled) setError(e instanceof ApiError ? e.message : 'Failed to load settings.');
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin, fetchAll]);
+
+  if (!hydrated) return null;
 
   if (!isAdmin) {
     return (

@@ -77,5 +77,7 @@ jobs:
       - run: npm ci
       - name: Type check
         run: npx tsc --noEmit
-      - name: Lint and production build
+      - name: Lint
+        run: npm run lint
+      - name: Production build
         run: npm run build

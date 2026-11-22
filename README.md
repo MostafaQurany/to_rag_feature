@@ -97,6 +97,19 @@ Set `JWT_SECRET_KEY`, `DATABASE_URL` (app_user) and `MIGRATION_DATABASE_URL` (ow
 outside `APP_ENV=development|test` the API refuses to start with default secrets, a superuser
 database URL, the mock embedding provider, or wildcard CORS.
 
-Known limits: files are stored on local disk (no MinIO), background work runs in-process
-(no Celery worker), only `.xlsx` flows through the staging wizard (PDF/DOCX are indexed via
-`/knowledge/files/{id}/index`), and there are no Data Explorer / Settings screens yet.
+Background work and storage (both verified end to end):
+
+```powershell
+docker compose -f docker/docker-compose.yml up -d     # postgres, redis, s3 (SeaweedFS, S3 API on :9002)
+$env:TASK_EXECUTOR="celery"; $env:STORAGE_BACKEND="minio"; $env:MINIO_ENDPOINT="127.0.0.1:9002"
+celery -A src.workers.celery_app worker --pool=solo --loglevel=info -Q onboarding
+uvicorn src.main:app --port 8000
+```
+
+The `minio` storage backend speaks the plain S3 API through the `minio` client library, so any
+S3-compatible server works (MinIO's community Docker images are no longer published, so compose
+ships SeaweedFS). Defaults are `TASK_EXECUTOR=fastapi_background` and `STORAGE_BACKEND=local`.
+
+Known limits: only `.xlsx` flows through the staging wizard (PDF/DOCX are indexed via
+`/knowledge/files/{id}/index`), answer quality depends on the configured Ollama model, and
+the retrieval/OCR/volume benchmarks in the plan have not been run.

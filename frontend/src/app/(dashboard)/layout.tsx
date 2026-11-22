@@ -1,9 +1,10 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { getSession, getToken, logout } from '@/lib/api';
+import { logout } from '@/lib/api';
+import { useSession } from '@/lib/session';
 
 const NAV = [
   { href: '/dashboard', label: 'Dashboard' },
@@ -17,19 +18,14 @@ const NAV = [
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const pathname = usePathname();
-  const [ready, setReady] = useState(false);
-  const [tenant, setTenant] = useState('');
+  const { hydrated, token, session } = useSession();
+  const tenant = session?.tenant_name ?? '';
 
   useEffect(() => {
-    if (!getToken()) {
-      router.replace('/login');
-      return;
-    }
-    setTenant(getSession()?.tenant_name ?? '');
-    setReady(true);
-  }, [router]);
+    if (hydrated && !token) router.replace('/login');
+  }, [hydrated, token, router]);
 
-  if (!ready) {
+  if (!hydrated || !token) {
     return <div className="p-10 text-center text-sm text-gray-400">Checking session…</div>;
   }
 

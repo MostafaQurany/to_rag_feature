@@ -2,12 +2,13 @@
 
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { ApiError, getSession, listJobs, type ImportJob } from '@/lib/api';
+import { ApiError, listJobs, type ImportJob } from '@/lib/api';
+import { useSession } from '@/lib/session';
 
 export default function DashboardPage() {
   const [jobs, setJobs] = useState<ImportJob[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const session = getSession();
+  const { session } = useSession();
 
   useEffect(() => {
     listJobs()

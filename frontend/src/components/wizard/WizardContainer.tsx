@@ -12,7 +12,6 @@ import {
   listStaging,
   processJob,
   rollbackJob,
-  getSession,
   suggestMapping,
   uploadFile,
   type ApprovalResult,
@@ -21,6 +20,7 @@ import {
   type SchemaInfo,
   type StagingRecord,
 } from '@/lib/api';
+import { useSession } from '@/lib/session';
 import Step1Setup from './Step1Setup';
 import Step2Upload from './Step2Upload';
 import Step3Analyze from './Step3Analyze';
@@ -53,6 +53,7 @@ function message(err: unknown): string {
 }
 
 export default function WizardContainer({ jobId }: { jobId: string }) {
+  const { isAdmin } = useSession();
   const [step, setStep] = useState(1);
   const [maxStep, setMaxStep] = useState(1);
   const [busy, setBusy] = useState(false);
@@ -388,7 +389,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
             <Step8Complete
               result={approval}
               jobStatus={job?.status ?? ''}
-              canRollback={getSession()?.role === 'ADMIN'}
+              canRollback={isAdmin}
               onRollback={onRollback}
               rollbackMessage={rollbackMessage}
             />

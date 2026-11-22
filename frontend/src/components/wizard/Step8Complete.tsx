@@ -61,7 +61,7 @@ export default function Step8Complete({
       <div className="max-w-2xl space-y-4">
         <div className="p-4 bg-white border border-gray-200 rounded-xl text-sm text-gray-700">
           {jobStatus === 'COMMITTED'
-            ? 'This import was already committed. No further changes are possible.'
+            ? 'This import has been committed.'
             : 'This import has not been committed yet.'}
         </div>
         {jobStatus === 'COMMITTED' && (

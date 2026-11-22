@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ApiError,
   downloadEntitiesCsv,
@@ -19,11 +19,14 @@ export default function ExplorerPage() {
   const [applied, setApplied] = useState('');
   const [currentOnly, setCurrentOnly] = useState(true);
   const [offset, setOffset] = useState(0);
-  const [items, setItems] = useState<EntityItem[]>([]);
-  const [total, setTotal] = useState(0);
+  const [result, setResult] = useState<{ key: string; items: EntityItem[]; total: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
+
+  const key = JSON.stringify([schemaId, applied, currentOnly, offset]);
+  const loading = result?.key !== key;
+  const items = result?.items ?? [];
+  const total = result?.total ?? 0;
 
   useEffect(() => {
     listSchemas()
@@ -31,29 +34,31 @@ export default function ExplorerPage() {
       .catch((e) => setError(e instanceof ApiError ? e.message : 'Failed to load schemas.'));
   }, []);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const page = await listEntities({
-        schema_id: schemaId || undefined,
-        q: applied || undefined,
-        current_only: currentOnly,
-        limit: PAGE_SIZE,
-        offset,
-      });
-      setItems(page.items);
-      setTotal(page.total);
-    } catch (e) {
-      setError(e instanceof ApiError ? e.message : 'Failed to load records.');
-    } finally {
-      setLoading(false);
-    }
-  }, [schemaId, applied, currentOnly, offset]);
-
   useEffect(() => {
-    void load();
-  }, [load]);
+    let cancelled = false;
+    (async () => {
+      try {
+        const page = await listEntities({
+          schema_id: schemaId || undefined,
+          q: applied || undefined,
+          current_only: currentOnly,
+          limit: PAGE_SIZE,
+          offset,
+        });
+        if (cancelled) return;
+        setResult({ key, items: page.items, total: page.total });
+        setError(null);
+      } catch (e) {
+        if (!cancelled) {
+          setError(e instanceof ApiError ? e.message : 'Failed to load records.');
+          setResult({ key, items: [], total: 0 });
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [key, schemaId, applied, currentOnly, offset]);
 
   const columns = Array.from(new Set(items.flatMap((i) => Object.keys(i.attributes))));
 
