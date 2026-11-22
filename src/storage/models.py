@@ -14,6 +14,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -131,6 +132,7 @@ class SchemaField(Base):
     precision: Mapped[int | None] = mapped_column(Integer, nullable=True)  # e.g., 18 for monetary
     scale: Mapped[int | None] = mapped_column(Integer, nullable=True)  # e.g., 4 for currency
     is_required: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_key: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     validation_regex: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     schema_def: Mapped["SchemaDefinition"] = relationship("SchemaDefinition", back_populates="fields")
@@ -177,6 +179,15 @@ class Entity(Base):
     __table_args__ = (
         Index("idx_entities_tenant_schema", "tenant_id", "schema_id"),
         Index("idx_entities_ext_key", "tenant_id", "external_key"),
+        Index(
+            "uq_entity_key_version",
+            "tenant_id",
+            "schema_id",
+            "external_key",
+            "version",
+            unique=True,
+            postgresql_where=text("external_key IS NOT NULL"),
+        ),
     )
 
 

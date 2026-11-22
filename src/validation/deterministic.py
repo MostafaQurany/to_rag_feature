@@ -1,12 +1,30 @@
-"""Tier 1 Deterministic Validation Engine using exact Decimal arithmetic and business rules."""
+"""Tier 1 Deterministic Validation Engine using exact Decimal arithmetic and business rules.
 
+No value is ever guessed or silently altered: anything that cannot be parsed or does not fit
+the configured precision/scale is reported as an error and left for a human to correct.
+"""
+
+import math
 import re
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
+
 from pydantic import BaseModel, Field
 
 from src.schemas.registry import SchemaFieldDTO
+
+_ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
+_PLAIN_NUMBER = re.compile(r"^[+-]?\d+(\.\d+)?$")
+_THOUSANDS_NUMBER = re.compile(r"^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$")
+_CURRENCY_SYMBOLS = "$€£¥"
+
+_TRUE_VALUES = {"true", "yes", "y", "1", "نعم"}
+_FALSE_VALUES = {"false", "no", "n", "0", "لا"}
+
+_DAY_FIRST_FORMATS = ["%d/%m/%Y"]
+_MONTH_FIRST_FORMATS = ["%m/%d/%Y"]
+_ISO_FORMATS = ["%Y-%m-%d", "%Y/%m/%d"]
 
 
 class ValidationErrorDetail(BaseModel):
@@ -24,7 +42,228 @@ class ValidationResult(BaseModel):
     errors: list[ValidationErrorDetail] = Field(default_factory=list)
 
 
+def json_safe(value: Any) -> Any:
+    """Convert validator output into JSON/JSONB-safe values (Decimal -> exact string)."""
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {k: json_safe(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [json_safe(v) for v in value]
+    return value
+
+
+def _is_blank(val: Any) -> bool:
+    return val is None or (isinstance(val, str) and val.strip() == "")
+
+
+def parse_decimal(val: Any) -> Decimal:
+    """Strictly parse a number. Raises InvalidOperation / ValueError when not a clean number."""
+    if isinstance(val, bool):
+        raise ValueError("boolean is not a number")
+    if isinstance(val, Decimal):
+        dec = val
+    elif isinstance(val, int):
+        dec = Decimal(val)
+    elif isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError("non-finite number")
+        dec = Decimal(str(val))
+    else:
+        text = str(val).strip().translate(_ARABIC_DIGITS)
+        text = text.strip(_CURRENCY_SYMBOLS + " ")
+        if _THOUSANDS_NUMBER.match(text):
+            text = text.replace(",", "")
+        elif not _PLAIN_NUMBER.match(text):
+            raise ValueError(f"'{val}' is not a plain number")
+        dec = Decimal(text)
+    if not dec.is_finite():
+        raise ValueError("non-finite number")
+    return dec
+
+
 class DeterministicValidator:
+    def _error(
+        self,
+        row_idx: int,
+        sf: SchemaFieldDTO,
+        val: Any,
+        error_type: str,
+        message: str,
+        severity: str = "CRITICAL",
+    ) -> ValidationErrorDetail:
+        return ValidationErrorDetail(
+            row_index=row_idx,
+            field_name=sf.field_name,
+            rejected_value=json_safe(val),
+            error_type=error_type,
+            message=message,
+            severity=severity,
+        )
+
+    def validate_field(
+        self, row_idx: int, sf: SchemaFieldDTO, val: Any
+    ) -> tuple[Any, list[ValidationErrorDetail]]:
+        """Validate and normalize one field. Returns (normalized_value, errors)."""
+        errors: list[ValidationErrorDetail] = []
+
+        if _is_blank(val):
+            if sf.is_required:
+                errors.append(
+                    self._error(
+                        row_idx, sf, val, "MISSING_REQUIRED",
+                        f"Mandatory field '{sf.field_name}' is missing.",
+                    )
+                )
+            return None, errors
+
+        if sf.data_type == "NUMERIC":
+            return self._validate_numeric(row_idx, sf, val)
+        if sf.data_type == "INTEGER":
+            return self._validate_integer(row_idx, sf, val)
+        if sf.data_type == "BOOLEAN":
+            return self._validate_boolean(row_idx, sf, val)
+        if sf.data_type == "DATE":
+            return self._validate_date(row_idx, sf, val)
+        return self._validate_string(row_idx, sf, val)
+
+    def _validate_numeric(
+        self, row_idx: int, sf: SchemaFieldDTO, val: Any
+    ) -> tuple[Any, list[ValidationErrorDetail]]:
+        try:
+            dec = parse_decimal(val)
+        except (InvalidOperation, ValueError):
+            return None, [
+                self._error(row_idx, sf, val, "INVALID_TYPE", f"Invalid numeric value '{val}'.")
+            ]
+
+        if sf.scale is not None:
+            quantum = Decimal(1).scaleb(-sf.scale)
+            try:
+                quantized = dec.quantize(quantum)
+            except InvalidOperation:
+                return None, [
+                    self._error(row_idx, sf, val, "OUT_OF_RANGE", f"Value '{val}' is too large.")
+                ]
+            if quantized != dec:
+                return None, [
+                    self._error(
+                        row_idx, sf, val, "INVALID_FORMAT",
+                        f"Value '{val}' has more than {sf.scale} decimal places "
+                        "(not rounded automatically).",
+                    )
+                ]
+            dec = quantized
+
+        if sf.precision is not None:
+            exponent = dec.as_tuple().exponent
+            scale = sf.scale if sf.scale is not None else max(0, -exponent if isinstance(exponent, int) else 0)
+            int_digits = len(str(int(abs(dec))))
+            if int_digits > sf.precision - scale:
+                return None, [
+                    self._error(
+                        row_idx, sf, val, "OUT_OF_RANGE",
+                        f"Value '{val}' exceeds precision {sf.precision} (scale {scale}).",
+                    )
+                ]
+
+        errors: list[ValidationErrorDetail] = []
+        if dec < 0:
+            errors.append(
+                self._error(
+                    row_idx, sf, val, "OUT_OF_RANGE", f"Field '{sf.field_name}' must not be negative."
+                )
+            )
+        return dec, errors
+
+    def _validate_integer(
+        self, row_idx: int, sf: SchemaFieldDTO, val: Any
+    ) -> tuple[Any, list[ValidationErrorDetail]]:
+        try:
+            dec = parse_decimal(val)
+            if dec != dec.to_integral_value():
+                raise ValueError("not an integer")
+            return int(dec), []
+        except (InvalidOperation, ValueError):
+            return None, [
+                self._error(row_idx, sf, val, "INVALID_TYPE", f"Invalid integer value '{val}'.")
+            ]
+
+    def _validate_boolean(
+        self, row_idx: int, sf: SchemaFieldDTO, val: Any
+    ) -> tuple[Any, list[ValidationErrorDetail]]:
+        if isinstance(val, bool):
+            return val, []
+        text = str(val).strip().lower()
+        if text in _TRUE_VALUES:
+            return True, []
+        if text in _FALSE_VALUES:
+            return False, []
+        return None, [
+            self._error(row_idx, sf, val, "INVALID_TYPE", f"Invalid boolean value '{val}'.")
+        ]
+
+    def _validate_date(
+        self, row_idx: int, sf: SchemaFieldDTO, val: Any
+    ) -> tuple[Any, list[ValidationErrorDetail]]:
+        if isinstance(val, datetime):
+            return val.date().isoformat(), []
+        if isinstance(val, date):
+            return val.isoformat(), []
+
+        text = str(val).strip()
+
+        def _try(formats: list[str]) -> date | None:
+            for fmt in formats:
+                try:
+                    return datetime.strptime(text, fmt).date()
+                except ValueError:
+                    continue
+            return None
+
+        iso = _try(_ISO_FORMATS)
+        if iso:
+            return iso.isoformat(), []
+
+        day_first = _try(_DAY_FIRST_FORMATS)
+        month_first = _try(_MONTH_FIRST_FORMATS)
+        if day_first and month_first and day_first != month_first:
+            # Genuinely ambiguous (e.g. 03/04/2026): choose day-first but flag for human review.
+            return day_first.isoformat(), [
+                self._error(
+                    row_idx, sf, val, "INVALID_FORMAT",
+                    f"Date '{val}' is ambiguous (day-first assumed); please confirm.",
+                    severity="WARNING",
+                )
+            ]
+        resolved = day_first or month_first
+        if resolved:
+            return resolved.isoformat(), []
+
+        return None, [
+            self._error(
+                row_idx, sf, val, "INVALID_FORMAT",
+                f"Could not parse date '{val}' into YYYY-MM-DD format.",
+            )
+        ]
+
+    def _validate_string(
+        self, row_idx: int, sf: SchemaFieldDTO, val: Any
+    ) -> tuple[Any, list[ValidationErrorDetail]]:
+        str_val = str(val).strip()
+        if sf.validation_regex and not re.match(sf.validation_regex, str_val):
+            return str_val, [
+                self._error(
+                    row_idx, sf, val, "INVALID_FORMAT",
+                    f"Value '{val}' violates pattern {sf.validation_regex}.",
+                )
+            ]
+        return str_val, []
+
     def validate_row(
         self,
         row_idx: int,
@@ -36,121 +275,9 @@ class DeterministicValidator:
         normalized: dict[str, Any] = {}
 
         for sf in schema_fields:
-            val = raw_row.get(sf.field_name)
-
-            # 1. Mandatory check
-            if sf.is_required and (val is None or str(val).strip() == ""):
-                errors.append(
-                    ValidationErrorDetail(
-                        row_index=row_idx,
-                        field_name=sf.field_name,
-                        rejected_value=val,
-                        error_type="MISSING_REQUIRED",
-                        message=f"Mandatory field '{sf.field_name}' is missing.",
-                        severity="CRITICAL",
-                    )
-                )
-                normalized[sf.field_name] = None
-                continue
-
-            if val is None or str(val).strip() == "":
-                normalized[sf.field_name] = None
-                continue
-
-            # 2. Type validation & normalization
-            if sf.data_type == "NUMERIC":
-                try:
-                    # Strip commas and currency symbols
-                    clean_str = re.sub(r"[^\d.\-]", "", str(val))
-                    dec_val = Decimal(clean_str)
-
-                    # Validate precision & scale if specified
-                    if sf.scale is not None:
-                        dec_val = dec_val.quantize(Decimal(10) ** -sf.scale)
-
-                    normalized[sf.field_name] = dec_val
-
-                    # Range checks (e.g. monetary amounts must not be negative)
-                    if dec_val < 0:
-                        errors.append(
-                            ValidationErrorDetail(
-                                row_index=row_idx,
-                                field_name=sf.field_name,
-                                rejected_value=val,
-                                error_type="OUT_OF_RANGE",
-                                message=f"Field '{sf.field_name}' must not be negative.",
-                                severity="CRITICAL",
-                            )
-                        )
-                except (InvalidOperation, ValueError):
-                    errors.append(
-                        ValidationErrorDetail(
-                            row_index=row_idx,
-                            field_name=sf.field_name,
-                            rejected_value=val,
-                            error_type="INVALID_TYPE",
-                            message=f"Invalid numeric value '{val}'.",
-                            severity="CRITICAL",
-                        )
-                    )
-                    normalized[sf.field_name] = None
-
-            elif sf.data_type == "DATE":
-                parsed_date = None
-                date_str = str(val).strip()
-                for fmt in ["%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%Y/%m/%d"]:
-                    try:
-                        parsed_date = datetime.strptime(date_str, fmt).date()
-                        break
-                    except ValueError:
-                        continue
-
-                if parsed_date:
-                    normalized[sf.field_name] = parsed_date.isoformat()
-                else:
-                    errors.append(
-                        ValidationErrorDetail(
-                            row_index=row_idx,
-                            field_name=sf.field_name,
-                            rejected_value=val,
-                            error_type="INVALID_FORMAT",
-                            message=f"Could not parse date '{val}' into YYYY-MM-DD format.",
-                            severity="CRITICAL",
-                        )
-                    )
-                    normalized[sf.field_name] = None
-
-            elif sf.data_type == "INTEGER":
-                try:
-                    normalized[sf.field_name] = int(str(val).split(".")[0])
-                except ValueError:
-                    errors.append(
-                        ValidationErrorDetail(
-                            row_index=row_idx,
-                            field_name=sf.field_name,
-                            rejected_value=val,
-                            error_type="INVALID_TYPE",
-                            message=f"Invalid integer value '{val}'.",
-                            severity="CRITICAL",
-                        )
-                    )
-                    normalized[sf.field_name] = None
-
-            else:  # STRING
-                str_val = str(val).strip()
-                normalized[sf.field_name] = str_val
-                if sf.validation_regex:
-                    if not re.match(sf.validation_regex, str_val):
-                        errors.append(
-                            ValidationErrorDetail(
-                                row_index=row_idx,
-                                field_name=sf.field_name,
-                                rejected_value=val,
-                                error_type="INVALID_FORMAT",
-                                message=f"Value '{val}' violates pattern {sf.validation_regex}.",
-                                severity="WARNING",
-                            )
-                        )
+            norm, field_errors = self.validate_field(row_idx, sf, raw_row.get(sf.field_name))
+            normalized[sf.field_name] = norm
+            errors.extend(field_errors)
 
         has_critical = any(e.severity == "CRITICAL" for e in errors)
         return ValidationResult(

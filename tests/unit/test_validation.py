@@ -100,3 +100,48 @@ def test_entity_deduplication_and_diff():
 
     # Record 2: NEW
     assert diffs[1].action == "NEW"
+
+
+def _sf(**kw):
+    return SchemaFieldDTO(field_name="f", **kw)
+
+
+def test_numeric_rejects_excess_scale_instead_of_rounding():
+    v = DeterministicValidator()
+    norm, errs = v.validate_field(1, _sf(data_type="NUMERIC", precision=18, scale=2), "10.005")
+    assert norm is None and errs[0].error_type == "INVALID_FORMAT"
+
+
+def test_numeric_enforces_precision():
+    v = DeterministicValidator()
+    _, errs = v.validate_field(1, _sf(data_type="NUMERIC", precision=6, scale=4), "123.5")
+    assert errs and errs[0].error_type == "OUT_OF_RANGE"
+    norm, errs = v.validate_field(1, _sf(data_type="NUMERIC", precision=6, scale=4), "14.5")
+    assert not errs and norm == Decimal("14.5000")
+
+
+@pytest.mark.parametrize("bad", ["1e5", "1,5", "1.2.3", "--5", True, float("nan"), "12abc"])
+def test_numeric_rejects_ambiguous_input(bad):
+    norm, errs = DeterministicValidator().validate_field(1, _sf(data_type="NUMERIC"), bad)
+    assert norm is None and errs
+
+
+def test_numeric_accepts_thousands_and_arabic_digits():
+    v = DeterministicValidator()
+    assert v.validate_field(1, _sf(data_type="NUMERIC"), "1,234.50")[0] == Decimal("1234.50")
+    assert v.validate_field(1, _sf(data_type="NUMERIC"), "١٢٣٫٥")[0] == Decimal("123.5")
+
+
+def test_integer_rejects_fraction_and_boolean_branch():
+    v = DeterministicValidator()
+    assert v.validate_field(1, _sf(data_type="INTEGER"), "3.7")[0] is None
+    assert v.validate_field(1, _sf(data_type="INTEGER"), "3.0")[0] == 3
+    assert v.validate_field(1, _sf(data_type="BOOLEAN"), "نعم")[0] is True
+    assert v.validate_field(1, _sf(data_type="BOOLEAN"), "maybe")[0] is None
+
+
+def test_ambiguous_date_is_warning_not_silent():
+    norm, errs = DeterministicValidator().validate_field(1, _sf(data_type="DATE"), "03/04/2026")
+    assert norm == "2026-04-03" and errs[0].severity == "WARNING"
+    norm, errs = DeterministicValidator().validate_field(1, _sf(data_type="DATE"), "25/04/2026")
+    assert norm == "2026-04-25" and not errs

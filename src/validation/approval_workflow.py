@@ -1,22 +1,74 @@
-"""Staging Records Management and Human Approval State Machine."""
+"""Staging Records Management and Human Approval State Machine.
+
+Job lifecycle relevant here:  STAGING --(approve)--> COMMITTED.
+Corrections are only accepted while a job is in STAGING. Approval is idempotent: a second
+call on a COMMITTED job creates nothing and reports the original result.
+"""
 
 import uuid
+from dataclasses import dataclass
 from typing import Any
-from sqlalchemy import select, update
+
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.storage.models import (
-    Entity,
-    EntityCorrection,
-    ImportJob,
-    StagingRecord,
-)
+from src.schemas.registry import schema_registry
+from src.storage.models import Entity, EntityCorrection, ImportJob, StagingRecord
+from src.storage.versioning import commit_records
+from src.validation.deterministic import deterministic_validator, json_safe
+
+EDITABLE_JOB_STATUS = "STAGING"
+
+
+class RecordNotFoundError(ValueError):
+    """Job or staging record does not exist for this tenant."""
+
+
+class JobStateError(ValueError):
+    """Job is not in a state that allows the requested action."""
+
+
+class InvalidCorrectionError(ValueError):
+    """The corrected value failed deterministic validation."""
+
+
+@dataclass
+class CommitResult:
+    committed: int
+    already_committed: bool
+    warning_records: int
+    created: int = 0
+    updated: int = 0
+    unchanged: int = 0
+    retired: int = 0
+
+
+def _status_from_errors(errors: list[dict[str, Any]]) -> str:
+    if any(e.get("severity") == "CRITICAL" for e in errors):
+        return "CRITICAL_ERROR"
+    if errors:
+        return "WARNING"
+    return "VALID"
 
 
 class ApprovalWorkflowService:
+    async def _get_job(
+        self, db: AsyncSession, tenant_uuid: uuid.UUID, job_uuid: uuid.UUID, lock: bool
+    ) -> ImportJob:
+        stmt = select(ImportJob).where(
+            ImportJob.id == job_uuid, ImportJob.tenant_id == tenant_uuid
+        )
+        if lock:
+            stmt = stmt.with_for_update()
+        job = (await db.execute(stmt)).scalar_one_or_none()
+        if not job:
+            raise RecordNotFoundError("Import job not found.")
+        return job
+
     async def correct_staging_field(
         self,
         tenant_id: str,
+        job_id: str,
         record_id: str,
         field_name: str,
         corrected_value: Any,
@@ -24,47 +76,67 @@ class ApprovalWorkflowService:
         reason: str | None,
         db: AsyncSession,
     ) -> StagingRecord:
-        """Record human reviewer correction and update staging normalized payload."""
+        """Re-validate a human correction deterministically before accepting it."""
         tenant_uuid = uuid.UUID(tenant_id)
+        job_uuid = uuid.UUID(job_id)
         rec_uuid = uuid.UUID(record_id)
         user_uuid = uuid.UUID(reviewer_user_id)
 
-        res = await db.execute(
-            select(StagingRecord).where(
-                StagingRecord.id == rec_uuid, StagingRecord.tenant_id == tenant_uuid
+        job = await self._get_job(db, tenant_uuid, job_uuid, lock=True)
+        if job.status != EDITABLE_JOB_STATUS:
+            raise JobStateError(
+                f"Job is '{job.status}'; corrections are only allowed while it is in STAGING."
             )
+
+        res = await db.execute(
+            select(StagingRecord)
+            .where(
+                StagingRecord.id == rec_uuid,
+                StagingRecord.import_job_id == job_uuid,
+                StagingRecord.tenant_id == tenant_uuid,
+            )
+            .with_for_update()
         )
         record = res.scalar_one_or_none()
         if not record:
-            raise ValueError("Staging record not found.")
+            raise RecordNotFoundError("Staging record not found.")
+
+        fields = await schema_registry.get_field_dtos(record.schema_id, db)
+        field_def = next((f for f in fields if f.field_name == field_name), None)
+        if field_def is None:
+            raise InvalidCorrectionError(f"Field '{field_name}' is not part of the schema.")
+
+        normalized, field_errors = deterministic_validator.validate_field(
+            record.row_index, field_def, corrected_value
+        )
+        critical = [e for e in field_errors if e.severity == "CRITICAL"]
+        if critical:
+            # Invalid edits are rejected outright; the record keeps its previous state.
+            raise InvalidCorrectionError("; ".join(e.message for e in critical))
 
         old_val = record.normalized_payload.get(field_name)
-
-        # Audit human correction
-        correction = EntityCorrection(
-            tenant_id=tenant_uuid,
-            staging_record_id=record.id,
-            field_name=field_name,
-            original_extracted_value=str(old_val),
-            corrected_value=str(corrected_value),
-            reviewer_user_id=user_uuid,
-            reason=reason,
+        db.add(
+            EntityCorrection(
+                tenant_id=tenant_uuid,
+                staging_record_id=record.id,
+                field_name=field_name,
+                original_extracted_value=None if old_val is None else str(old_val),
+                corrected_value=str(corrected_value),
+                reviewer_user_id=user_uuid,
+                reason=reason,
+            )
         )
-        db.add(correction)
 
-        # Update normalized payload
-        updated_payload = dict(record.normalized_payload)
-        updated_payload[field_name] = corrected_value
-        record.normalized_payload = updated_payload
+        payload = dict(record.normalized_payload)
+        payload[field_name] = json_safe(normalized)
+        record.normalized_payload = payload
 
-        # Re-evaluate validation status
-        if record.validation_errors:
-            remaining_errors = [
-                e for e in record.validation_errors if e.get("field_name") != field_name
-            ]
-            record.validation_errors = remaining_errors
-            if not remaining_errors:
-                record.validation_status = "VALID"
+        remaining = [
+            e for e in (record.validation_errors or []) if e.get("field_name") != field_name
+        ]
+        remaining.extend(e.model_dump(mode="json") for e in field_errors)
+        record.validation_errors = remaining or None
+        record.validation_status = _status_from_errors(remaining)
 
         await db.commit()
         await db.refresh(record)
@@ -76,53 +148,71 @@ class ApprovalWorkflowService:
         job_id: str,
         authorizer_user_id: str,
         db: AsyncSession,
-    ) -> int:
-        """Human Gate: Commit all valid staging records for a job into production entities."""
+        confirm_deletions: bool = False,
+    ) -> CommitResult:
+        """Human gate: write validated staging records into production entities, exactly once."""
         tenant_uuid = uuid.UUID(tenant_id)
         job_uuid = uuid.UUID(job_id)
 
-        # Verify job
-        res_job = await db.execute(
-            select(ImportJob).where(ImportJob.id == job_uuid, ImportJob.tenant_id == tenant_uuid)
-        )
-        job = res_job.scalar_one_or_none()
-        if not job:
-            raise ValueError("Import job not found.")
+        job = await self._get_job(db, tenant_uuid, job_uuid, lock=True)
 
-        # Fetch staging records
+        if job.status == "COMMITTED":
+            existing = await db.execute(
+                select(func.count())
+                .select_from(Entity)
+                .where(
+                    Entity.tenant_id == tenant_uuid,
+                    Entity.provenance_summary["import_job_id"].astext == str(job.id),
+                )
+            )
+            return CommitResult(
+                committed=int(existing.scalar_one()), already_committed=True, warning_records=0
+            )
+
+        if job.status != EDITABLE_JOB_STATUS:
+            raise JobStateError(
+                f"Job is '{job.status}'; only jobs in STAGING can be approved."
+            )
+
         res_staging = await db.execute(
-            select(StagingRecord).where(
+            select(StagingRecord)
+            .where(
                 StagingRecord.import_job_id == job_uuid,
                 StagingRecord.tenant_id == tenant_uuid,
             )
+            .order_by(StagingRecord.row_index.asc())
         )
         records = list(res_staging.scalars().all())
 
-        # Check blocking critical errors
+        if not records:
+            raise JobStateError("Cannot approve an import job with no staging records.")
+
         blocking = [r for r in records if r.validation_status == "CRITICAL_ERROR"]
         if blocking:
-            raise ValueError(
+            raise JobStateError(
                 f"Cannot approve import job: {len(blocking)} records contain critical blocking errors."
             )
 
-        committed_count = 0
-        for r in records:
-            entity = Entity(
-                tenant_id=tenant_uuid,
-                schema_id=r.schema_id,
-                attributes=r.normalized_payload,
-                raw_source_values=r.raw_payload,
-                provenance_summary=r.provenance_pointer,
-                version=1,
-                is_current=True,
-            )
-            db.add(entity)
-            committed_count += 1
+        key_fields: dict[uuid.UUID, list[str]] = {}
+        for schema_id in {r.schema_id for r in records}:
+            dtos = await schema_registry.get_field_dtos(schema_id, db)
+            key_fields[schema_id] = [f.field_name for f in dtos if f.is_key]
 
-        # Update Job Status
+        stats = await commit_records(
+            db, tenant_uuid, job, records, key_fields, confirm_deletions=confirm_deletions
+        )
+
         job.status = "COMMITTED"
         await db.commit()
-        return committed_count
+        return CommitResult(
+            committed=stats.written,
+            already_committed=False,
+            warning_records=sum(1 for r in records if r.validation_status == "WARNING"),
+            created=stats.created,
+            updated=stats.updated,
+            unchanged=stats.unchanged,
+            retired=stats.retired,
+        )
 
 
 approval_service = ApprovalWorkflowService()

@@ -54,6 +54,16 @@ async def init_database() -> None:
         # 2. Tables
         await conn.run_sync(Base.metadata.create_all)
 
+        # 2b. Additive upgrades for databases created by earlier versions
+        await conn.execute(text(
+            "ALTER TABLE schema_fields ADD COLUMN IF NOT EXISTS is_key BOOLEAN NOT NULL DEFAULT false;"
+        ))
+        await conn.execute(text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_entity_key_version "
+            "ON entities (tenant_id, schema_id, external_key, version) "
+            "WHERE external_key IS NOT NULL;"
+        ))
+
         # 3. Non-superuser application role
         await conn.execute(text("""
             DO $$

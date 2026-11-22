@@ -11,7 +11,13 @@ from src.api.v1.utils import parse_uuid as _parse_uuid
 from src.core.database import get_db_session
 from src.core.security import TokenData, get_current_user, require_roles
 from src.storage.models import StagingRecord
-from src.validation.approval_workflow import approval_service
+from src.storage.versioning import DeletionsNotConfirmedError, DuplicateKeyError
+from src.validation.approval_workflow import (
+    InvalidCorrectionError,
+    JobStateError,
+    RecordNotFoundError,
+    approval_service,
+)
 
 router = APIRouter(prefix="/staging", tags=["Staging & Human Approval Studio"])
 
@@ -36,6 +42,12 @@ class ApprovalResponse(BaseModel):
     job_id: str
     status: str
     committed_entities_count: int
+    created: int = 0
+    updated: int = 0
+    unchanged: int = 0
+    retired: int = 0
+    warning_records: int = 0
+    already_committed: bool = False
     message: str
 
 
@@ -84,6 +96,7 @@ async def correct_staging_cell(
     try:
         updated = await approval_service.correct_staging_field(
             tenant_id=current_user.tenant_id,
+            job_id=job_id,
             record_id=record_id,
             field_name=req.field_name,
             corrected_value=req.corrected_value,
@@ -100,30 +113,52 @@ async def correct_staging_cell(
             validation_status=updated.validation_status,
             validation_errors=updated.validation_errors,
         )
-    except ValueError as e:
+    except RecordNotFoundError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+    except InvalidCorrectionError as e:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e)) from e
+    except JobStateError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
 
 
 @router.post("/{job_id}/approve", response_model=ApprovalResponse)
 async def approve_import_job(
     job_id: str,
+    confirm_deletions: bool = False,
     current_user: TokenData = Depends(require_roles("ADMIN", "REVIEWER")),
     db: AsyncSession = Depends(get_db_session),
 ) -> Any:
     """Human Authorization Gate: Commit valid staging records into production tables."""
     _parse_uuid(job_id, "job_id")
     try:
-        count = await approval_service.commit_approved_job(
+        result = await approval_service.commit_approved_job(
             tenant_id=current_user.tenant_id,
             job_id=job_id,
             authorizer_user_id=current_user.user_id,
             db=db,
+            confirm_deletions=confirm_deletions,
         )
-        return ApprovalResponse(
-            job_id=job_id,
-            status="COMMITTED",
-            committed_entities_count=count,
-            message=f"Successfully approved and committed {count} records into production.",
+    except RecordNotFoundError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+    except (JobStateError, DuplicateKeyError, DeletionsNotConfirmedError) as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
+
+    if result.already_committed:
+        message = f"Job was already committed ({result.committed} entities). Nothing changed."
+    else:
+        message = (
+            f"Committed {result.created} new and {result.updated} updated records "
+            f"({result.unchanged} unchanged, {result.retired} retired)."
         )
-    except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
+    return ApprovalResponse(
+        job_id=job_id,
+        status="COMMITTED",
+        committed_entities_count=result.committed,
+        created=result.created,
+        updated=result.updated,
+        unchanged=result.unchanged,
+        retired=result.retired,
+        warning_records=result.warning_records,
+        already_committed=result.already_committed,
+        message=message,
+    )

@@ -16,6 +16,7 @@ class SchemaFieldDTO(BaseModel):
     precision: int | None = None
     scale: int | None = None
     is_required: bool = False
+    is_key: bool = False  # part of the business key used for matching/deduplication
     validation_regex: str | None = None
 
 
@@ -33,7 +34,7 @@ DEFAULT_SCHEMA_TEMPLATES: list[SchemaDefinitionDTO] = [
         name="Customer",
         description="Standard individual or corporate customer profile",
         fields=[
-            SchemaFieldDTO(field_name="customer_id", data_type="STRING", is_required=True),
+            SchemaFieldDTO(field_name="customer_id", data_type="STRING", is_required=True, is_key=True),
             SchemaFieldDTO(field_name="full_name", data_type="STRING", is_required=True),
             SchemaFieldDTO(field_name="phone", data_type="STRING", validation_regex=r"^\+?[0-9]{8,15}$"),
             SchemaFieldDTO(field_name="email", data_type="STRING"),
@@ -44,7 +45,7 @@ DEFAULT_SCHEMA_TEMPLATES: list[SchemaDefinitionDTO] = [
         name="LoanContract",
         description="Credit facilities, contracts, and installment loans",
         fields=[
-            SchemaFieldDTO(field_name="contract_number", data_type="STRING", is_required=True),
+            SchemaFieldDTO(field_name="contract_number", data_type="STRING", is_required=True, is_key=True),
             SchemaFieldDTO(field_name="customer_name", data_type="STRING", is_required=True),
             SchemaFieldDTO(field_name="finance_amount", data_type="NUMERIC", precision=18, scale=4, is_required=True),
             SchemaFieldDTO(field_name="currency", data_type="STRING", is_required=True),
@@ -57,7 +58,7 @@ DEFAULT_SCHEMA_TEMPLATES: list[SchemaDefinitionDTO] = [
         name="Invoice",
         description="Accounts receivable and payable invoices",
         fields=[
-            SchemaFieldDTO(field_name="invoice_number", data_type="STRING", is_required=True),
+            SchemaFieldDTO(field_name="invoice_number", data_type="STRING", is_required=True, is_key=True),
             SchemaFieldDTO(field_name="client_name", data_type="STRING", is_required=True),
             SchemaFieldDTO(field_name="subtotal", data_type="NUMERIC", precision=18, scale=4, is_required=True),
             SchemaFieldDTO(field_name="tax_amount", data_type="NUMERIC", precision=18, scale=4),
@@ -103,6 +104,7 @@ class SchemaRegistry:
                     precision=f.precision,
                     scale=f.scale,
                     is_required=f.is_required,
+                    is_key=f.is_key,
                     validation_regex=f.validation_regex,
                 )
                 db.add(s_field)
@@ -122,6 +124,27 @@ class SchemaRegistry:
             .order_by(SchemaDefinition.name.asc())
         )
         return list(res.scalars().all())
+
+
+    async def get_field_dtos(self, schema_id: uuid.UUID, db: AsyncSession) -> list[SchemaFieldDTO]:
+        """Load a schema's fields as DTOs for the deterministic validator (RLS-scoped)."""
+        res = await db.execute(
+            select(SchemaField)
+            .where(SchemaField.schema_id == schema_id)
+            .order_by(SchemaField.field_name.asc())
+        )
+        return [
+            SchemaFieldDTO(
+                field_name=f.field_name,
+                data_type=f.data_type,
+                precision=f.precision,
+                scale=f.scale,
+                is_required=f.is_required,
+                is_key=f.is_key,
+                validation_regex=f.validation_regex,
+            )
+            for f in res.scalars().all()
+        ]
 
 
 schema_registry = SchemaRegistry()
