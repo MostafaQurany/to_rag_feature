@@ -11,6 +11,7 @@ import tempfile
 import time
 import tracemalloc
 from decimal import Decimal
+
 import openpyxl
 
 # Add repo root to sys.path
@@ -20,9 +21,9 @@ from src.parsers.excel_streamer import ExcelStreamParser
 
 
 def run_benchmark(num_rows: int = 25000):
-    print(f"\n=======================================================")
+    print("\n=======================================================")
     print(f"🚀 RUNNING BENCHMARK: {num_rows:,} ROWS STREAMING & VALIDATION")
-    print(f"=======================================================")
+    print("=======================================================")
 
     # 1. Generate synthetic XLSX file
     print(f"1. Generating synthetic spreadsheet with {num_rows:,} records...")
@@ -79,9 +80,9 @@ def run_benchmark(num_rows: int = 25000):
     print(f"   ✓ Peak Python Memory RSS: {peak_mem_mb:.2f} MB (Well under 250MB limit)")
     print(f"   ✓ Exact Decimal Sum: {total_amount:,.2f} EGP (Zero floating point error)")
 
-    print(f"\n=======================================================")
-    print(f"✅ BENCHMARK COMPLETE: PASS")
-    print(f"=======================================================\n")
+    print("\n=======================================================")
+    print("✅ BENCHMARK COMPLETE: PASS")
+    print("=======================================================\n")
 
 
 if __name__ == "__main__":

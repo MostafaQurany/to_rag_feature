@@ -1,6 +1,5 @@
 """Data Quality Report generator for Step 5 (Validate) and Step 6 (Preview)."""
 
-from typing import Any
 from pydantic import BaseModel, Field
 
 from src.validation.deterministic import ValidationErrorDetail, ValidationResult

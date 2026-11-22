@@ -1,8 +1,8 @@
 """Structured Data Extraction Engine: Extracts typed candidate fields with provenance."""
 
 import json
-from decimal import Decimal
 from typing import Any
+
 from pydantic import BaseModel, Field
 
 from src.core.llm_provider import BaseLLMProvider, get_llm_provider

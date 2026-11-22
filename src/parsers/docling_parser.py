@@ -1,7 +1,6 @@
 """Docling 2.x Document Layout and Table Extraction Engine."""
 
 import asyncio
-from pathlib import Path
 from typing import Any
 
 from docling.datamodel.base_models import InputFormat
@@ -28,7 +27,7 @@ def _provenance(item: Any) -> tuple[int | None, dict[str, float] | None]:
 
 
 class DoclingParser(BaseDocumentParser):
-    def __init__(self):
+    def __init__(self) -> None:
         # Lazy initialization of converter
         self._converter: DocumentConverter | None = None
 

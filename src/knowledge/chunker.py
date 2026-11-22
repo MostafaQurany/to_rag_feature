@@ -1,8 +1,8 @@
 """Structure-Aware Semantic Chunker for Documents."""
 
-import re
 from typing import Any
-from pydantic import BaseModel, Field
+
+from pydantic import BaseModel
 
 from src.parsers.base import ParsedDocument
 

@@ -84,3 +84,230 @@ export function queryKnowledge(query: string, topK = 5): Promise<CitedAnswer> {
     body: JSON.stringify({ query, top_k: topK }),
   });
 }
+
+/* ---------- Auth ---------- */
+
+export interface AuthResponse {
+  access_token: string;
+  user_id: string;
+  tenant_id: string;
+  tenant_name: string;
+  role: string;
+}
+
+const SESSION_KEY = 'auth_session';
+
+export function getSession(): Omit<AuthResponse, 'access_token'> | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(SESSION_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function storeSession(res: AuthResponse): void {
+  setToken(res.access_token);
+  try {
+    const { access_token: _omit, ...rest } = res;
+    void _omit;
+    window.localStorage.setItem(SESSION_KEY, JSON.stringify(rest));
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+export function logout(): void {
+  setToken(null);
+  try {
+    window.localStorage.removeItem(SESSION_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+export async function login(
+  tenant_slug: string,
+  email: string,
+  password: string,
+): Promise<AuthResponse> {
+  const res = await apiFetch<AuthResponse>('/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ tenant_slug, email, password }),
+  });
+  storeSession(res);
+  return res;
+}
+
+export async function registerTenant(input: {
+  company_name: string;
+  slug: string;
+  admin_name: string;
+  admin_email: string;
+  admin_password: string;
+}): Promise<AuthResponse> {
+  const res = await apiFetch<AuthResponse>('/auth/register-tenant', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+  storeSession(res);
+  return res;
+}
+
+/* ---------- Import jobs ---------- */
+
+export interface JobFile {
+  id: string;
+  file_name: string;
+  file_size_bytes: number;
+  mime_type: string;
+  quarantine_status: string;
+  sha256_hash: string;
+}
+
+export interface JobQuality {
+  total: number;
+  valid: number;
+  warning: number;
+  critical: number;
+  score_percent: number;
+}
+
+export interface ImportJob {
+  id: string;
+  title: string;
+  import_mode: 'DELTA' | 'FULL_SNAPSHOT';
+  status: string;
+  error_message: string | null;
+  files: JobFile[];
+  quality: JobQuality | null;
+}
+
+export const createJob = (title: string, import_mode: string) =>
+  apiFetch<ImportJob>('/projects/jobs', {
+    method: 'POST',
+    body: JSON.stringify({ title, import_mode }),
+  });
+
+export const listJobs = () => apiFetch<ImportJob[]>('/projects/jobs');
+export const getJob = (id: string) => apiFetch<ImportJob>(`/projects/jobs/${id}`);
+
+export function uploadFile(jobId: string, file: File) {
+  const form = new FormData();
+  form.append('file', file);
+  return apiFetch<JobFile>(`/projects/jobs/${jobId}/upload`, { method: 'POST', body: form });
+}
+
+export interface SheetAnalysis {
+  sheet_name: string;
+  headers: string[];
+  total_rows: number;
+  preview_rows: Record<string, unknown>[];
+}
+
+export interface JobAnalysis {
+  file_id: string;
+  file_name: string;
+  sheets: SheetAnalysis[];
+}
+
+export const analyzeJob = (id: string) => apiFetch<JobAnalysis>(`/projects/jobs/${id}/analysis`);
+
+export const processJob = (
+  id: string,
+  body: { schema_id: string; mapping: Record<string, string>; sheet_name: string | null },
+) =>
+  apiFetch<ImportJob>(`/projects/jobs/${id}/process`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+
+/* ---------- Schemas & mapping ---------- */
+
+export interface SchemaField {
+  field_name: string;
+  data_type: string;
+  is_required: boolean;
+  is_key: boolean;
+}
+
+export interface SchemaInfo {
+  id: string;
+  name: string;
+  description: string | null;
+  version: number;
+  fields: SchemaField[];
+}
+
+export const listSchemas = () => apiFetch<SchemaInfo[]>('/schemas');
+
+export interface MappingCandidate {
+  source_column: string;
+  target_field: string | null;
+  confidence: number;
+  is_ambiguous: boolean;
+  ambiguity_options: string[];
+  reasoning: string;
+}
+
+export const suggestMapping = (schema_id: string, source_headers: string[]) =>
+  apiFetch<{ mappings: MappingCandidate[]; requires_user_disambiguation: boolean }>(
+    '/schemas/suggest-mapping',
+    { method: 'POST', body: JSON.stringify({ schema_id, source_headers }) },
+  );
+
+/* ---------- Staging & approval ---------- */
+
+export interface ValidationIssue {
+  field_name: string;
+  message: string;
+  severity: 'CRITICAL' | 'WARNING';
+  error_type: string;
+  rejected_value?: unknown;
+}
+
+export interface StagingRecord {
+  id: string;
+  row_index: number;
+  raw_payload: Record<string, unknown>;
+  normalized_payload: Record<string, unknown>;
+  provenance_pointer: Record<string, unknown>;
+  validation_status: 'VALID' | 'WARNING' | 'CRITICAL_ERROR';
+  validation_errors: ValidationIssue[] | null;
+}
+
+export const listStaging = (jobId: string) =>
+  apiFetch<StagingRecord[]>(`/staging/${jobId}/records`);
+
+export const correctRecord = (
+  jobId: string,
+  recordId: string,
+  field_name: string,
+  corrected_value: string,
+  reason?: string,
+) =>
+  apiFetch<StagingRecord>(`/staging/${jobId}/records/${recordId}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ field_name, corrected_value, reason }),
+  });
+
+export interface ApprovalResult {
+  job_id: string;
+  status: string;
+  committed_entities_count: number;
+  created: number;
+  updated: number;
+  unchanged: number;
+  retired: number;
+  warning_records: number;
+  already_committed: boolean;
+  indexing_scheduled: boolean;
+  message: string;
+}
+
+export const approveJob = (jobId: string, confirmDeletions = false) =>
+  apiFetch<ApprovalResult>(
+    `/staging/${jobId}/approve${confirmDeletions ? '?confirm_deletions=true' : ''}`,
+    { method: 'POST' },
+  );

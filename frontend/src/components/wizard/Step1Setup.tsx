@@ -3,77 +3,63 @@
 import React from 'react';
 
 interface Step1SetupProps {
-  importMode: string;
-  setImportMode: (mode: string) => void;
   title: string;
   setTitle: (title: string) => void;
+  importMode: 'DELTA' | 'FULL_SNAPSHOT';
+  setImportMode: (mode: 'DELTA' | 'FULL_SNAPSHOT') => void;
+  locked: boolean;
 }
 
-export default function Step1Setup({
-  importMode,
-  setImportMode,
-  title,
-  setTitle,
-}: Step1SetupProps) {
+const MODES = [
+  {
+    id: 'DELTA' as const,
+    name: 'Incremental update (default)',
+    text: 'The file contains additions and changes only. Records missing from the file are never touched.',
+  },
+  {
+    id: 'FULL_SNAPSHOT' as const,
+    name: 'Full snapshot',
+    text: 'The file is the complete current dataset. Existing records missing from it can be retired, but only after you explicitly confirm at approval.',
+  },
+];
+
+export default function Step1Setup({ title, setTitle, importMode, setImportMode, locked }: Step1SetupProps) {
   return (
-    <div className="space-y-6">
-      <div>
-        <label className="block text-sm font-semibold text-gray-700 mb-2">
-          Import Project Title
-        </label>
+    <div className="space-y-6 max-w-2xl">
+      <label className="block text-xs font-semibold text-gray-600">
+        Import title
         <input
-          type="text"
           value={title}
+          disabled={locked}
           onChange={(e) => setTitle(e.target.value)}
-          placeholder="e.g. Q4 Migration - Al-Noor Portfolio"
-          className="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none text-gray-800 text-sm"
+          placeholder="e.g. Loan portfolio, March 2026"
+          className="mt-1 w-full px-3 py-2 border border-gray-300 rounded-lg text-sm disabled:bg-gray-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
         />
-      </div>
+      </label>
 
-      <div>
-        <label className="block text-sm font-semibold text-gray-700 mb-2">
-          Import Strategy Mode
-        </label>
-        <div className="grid grid-cols-2 gap-4">
-          <div
-            onClick={() => setImportMode('DELTA')}
-            className={`p-4 border rounded-xl cursor-pointer transition-all ${
-              importMode === 'DELTA'
-                ? 'border-blue-600 bg-blue-50/50 ring-1 ring-blue-600'
-                : 'border-gray-200 hover:border-gray-300 bg-white'
-            }`}
+      <fieldset className="space-y-3" disabled={locked}>
+        <legend className="text-xs font-semibold text-gray-600 mb-1">Import strategy</legend>
+        {MODES.map((m) => (
+          <label
+            key={m.id}
+            className={`flex gap-3 p-4 border rounded-xl cursor-pointer ${
+              importMode === m.id ? 'border-blue-500 bg-blue-50/50' : 'border-gray-200 bg-white'
+            } ${locked ? 'opacity-70 cursor-not-allowed' : ''}`}
           >
-            <div className="flex items-center justify-between mb-1">
-              <span className="font-semibold text-gray-900 text-sm">Incremental Delta</span>
-              {importMode === 'DELTA' && (
-                <span className="w-2.5 h-2.5 rounded-full bg-blue-600"></span>
-              )}
-            </div>
-            <p className="text-xs text-gray-500">
-              Only inserts new records and updates modified fields based on entity primary key match.
-            </p>
-          </div>
-
-          <div
-            onClick={() => setImportMode('FULL_SNAPSHOT')}
-            className={`p-4 border rounded-xl cursor-pointer transition-all ${
-              importMode === 'FULL_SNAPSHOT'
-                ? 'border-blue-600 bg-blue-50/50 ring-1 ring-blue-600'
-                : 'border-gray-200 hover:border-gray-300 bg-white'
-            }`}
-          >
-            <div className="flex items-center justify-between mb-1">
-              <span className="font-semibold text-gray-900 text-sm">Full Snapshot Replace</span>
-              {importMode === 'FULL_SNAPSHOT' && (
-                <span className="w-2.5 h-2.5 rounded-full bg-blue-600"></span>
-              )}
-            </div>
-            <p className="text-xs text-gray-500">
-              Complete historical dataset ingestion with deep integrity verification.
-            </p>
-          </div>
-        </div>
-      </div>
+            <input
+              type="radio"
+              name="mode"
+              checked={importMode === m.id}
+              onChange={() => setImportMode(m.id)}
+              className="mt-1"
+            />
+            <span>
+              <span className="block text-sm font-semibold text-gray-800">{m.name}</span>
+              <span className="block text-xs text-gray-500 mt-0.5">{m.text}</span>
+            </span>
+          </label>
+        ))}
+      </fieldset>
     </div>
   );
 }

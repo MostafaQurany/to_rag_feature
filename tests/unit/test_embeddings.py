@@ -27,7 +27,9 @@ async def test_mock_embedding_is_stable_across_processes():
 async def test_related_texts_are_closer_than_unrelated():
     p = MockEmbeddingProvider(256)
     a, b, c = await p.embed_texts(["early repayment fee", "fee for early repayment", "satellite orbit"])
-    dot = lambda x, y: sum(i * j for i, j in zip(x, y))  # noqa: E731
+    def dot(x: list[float], y: list[float]) -> float:
+        return sum(i * j for i, j in zip(x, y, strict=True))
+
     assert dot(a, b) > 0.5 > dot(a, c)
 
 

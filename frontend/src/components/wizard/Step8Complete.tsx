@@ -1,59 +1,56 @@
 'use client';
 
 import React from 'react';
+import Link from 'next/link';
+import type { ApprovalResult } from '@/lib/api';
 
 export default function Step8Complete({
-  committedCount,
-  indexedChunks,
-  durationSec,
+  result,
+  jobStatus,
 }: {
-  committedCount: number;
-  indexedChunks: number;
-  durationSec: number;
+  result: ApprovalResult | null;
+  jobStatus: string;
 }) {
+  if (!result) {
+    return (
+      <div className="max-w-2xl p-4 bg-white border border-gray-200 rounded-xl text-sm text-gray-700">
+        {jobStatus === 'COMMITTED'
+          ? 'This import was already committed. No further changes are possible.'
+          : 'This import has not been committed yet.'}
+      </div>
+    );
+  }
+
+  const stat = (label: string, value: number) => (
+    <div className="p-4 bg-white border border-gray-200 rounded-xl">
+      <div className="text-2xl font-bold text-gray-900">{value}</div>
+      <div className="text-xs text-gray-500 mt-1">{label}</div>
+    </div>
+  );
+
   return (
-    <div className="text-center py-6 space-y-6">
-      <div className="w-16 h-16 mx-auto rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center text-2xl font-bold">
-        ✓
+    <div className="space-y-5 max-w-2xl">
+      <div className="p-4 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-sm">
+        {result.message}
       </div>
-
-      <div>
-        <h3 className="text-xl font-bold text-gray-900">Import & Ingestion Successful</h3>
-        <p className="text-xs text-gray-500 mt-1">
-          Data has been safely committed to production tables and vector index.
-        </p>
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        {stat('Created', result.created)}
+        {stat('Updated (new version)', result.updated)}
+        {stat('Unchanged (skipped)', result.unchanged)}
+        {stat('Retired', result.retired)}
       </div>
-
-      <div className="grid grid-cols-3 gap-4 max-w-lg mx-auto text-left">
-        <div className="p-4 bg-gray-50 rounded-xl border border-gray-100">
-          <div className="text-[10px] text-gray-400 font-bold uppercase">Committed Entities</div>
-          <div className="text-xl font-bold text-gray-800">{committedCount}</div>
-        </div>
-
-        <div className="p-4 bg-gray-50 rounded-xl border border-gray-100">
-          <div className="text-[10px] text-gray-400 font-bold uppercase">Vector Chunks</div>
-          <div className="text-xl font-bold text-gray-800">{indexedChunks}</div>
-        </div>
-
-        <div className="p-4 bg-gray-50 rounded-xl border border-gray-100">
-          <div className="text-[10px] text-gray-400 font-bold uppercase">Elapsed Time</div>
-          <div className="text-xl font-bold text-gray-800">{durationSec}s</div>
-        </div>
-      </div>
-
-      <div className="flex justify-center space-x-3 pt-4">
-        <button
-          onClick={() => alert('Exporting PostgreSQL Records as CSV...')}
-          className="px-4 py-2 border rounded-lg text-xs font-semibold text-gray-700 hover:bg-gray-50 shadow-2xs"
-        >
-          Download Verified CSV
-        </button>
-        <button
-          onClick={() => (window.location.href = '/knowledge')}
-          className="px-4 py-2 bg-blue-600 text-white rounded-lg text-xs font-semibold hover:bg-blue-700 shadow-2xs"
-        >
-          Explore Knowledge Base (RAG)
-        </button>
+      <p className="text-xs text-gray-500">
+        {result.indexing_scheduled
+          ? 'Indexing for search has been started in the background. It becomes searchable shortly.'
+          : 'No new content needed indexing.'}
+      </p>
+      <div className="flex gap-3">
+        <Link href="/knowledge" className="px-4 py-2 bg-blue-600 text-white rounded-lg text-xs font-semibold">
+          Search the knowledge base
+        </Link>
+        <Link href="/import" className="px-4 py-2 border rounded-lg text-xs font-semibold text-gray-700">
+          Back to imports
+        </Link>
       </div>
     </div>
   );

@@ -81,3 +81,22 @@
 * `mapping_agent.md`: استنتاج نوع المستند واقتراح الـ Field Mapping.
 * `validator_agent.md`: تدقيق جودة السجلات واكتشاف الأخطاء وتجهيز تقرير المراجعة.
 * `knowledge_agent.md`: تقطيع السياسات وفهرستها في pgvector والرد الموثق على الاستفسارات.
+
+## Running locally (verified flow)
+
+```powershell
+docker compose -f docker/docker-compose.yml up -d
+python -m src.storage.init_db          # owner connection: schema, app_user role, RLS policies
+uvicorn src.main:app --port 8000       # runs as the non-superuser app_user
+cd frontend; npm install; npm run dev  # http://localhost:3000/login
+python scripts/demo_e2e_flow.py        # drives the real API end to end
+pytest tests                           # unit + integration (needs the database above)
+```
+
+Set `JWT_SECRET_KEY`, `DATABASE_URL` (app_user) and `MIGRATION_DATABASE_URL` (owner) in `.env`;
+outside `APP_ENV=development|test` the API refuses to start with default secrets, a superuser
+database URL, the mock embedding provider, or wildcard CORS.
+
+Known limits: files are stored on local disk (no MinIO), background work runs in-process
+(no Celery worker), only `.xlsx` flows through the staging wizard (PDF/DOCX are indexed via
+`/knowledge/files/{id}/index`), and there are no Data Explorer / Settings screens yet.

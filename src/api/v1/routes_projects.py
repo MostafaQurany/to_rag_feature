@@ -257,7 +257,7 @@ async def analyze_job_file(
         file_name=file_row.file_name,
         sheets=[
             SheetAnalysis(
-                sheet_name=t.sheet_name,
+                sheet_name=t.sheet_name or "",
                 headers=t.headers,
                 total_rows=t.total_rows,
                 preview_rows=[json_safe(r) for r in t.rows[:5]],

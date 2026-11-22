@@ -1,93 +1,97 @@
 'use client';
 
 import React from 'react';
-
-interface MappingItem {
-  rawHeader: string;
-  mappedField: string;
-  confidence: number;
-  matchType: 'EXACT' | 'SYNONYM' | 'AMBIGUOUS' | 'UNMAPPED';
-}
+import type { SchemaField, SchemaInfo } from '@/lib/api';
 
 export default function Step4Mapping({
-  mappings,
-  onUpdateMapping,
+  schemas,
+  schemaId,
+  onSchemaChange,
+  headers,
+  mapping,
+  confidence,
+  onChange,
+  unmappedRequired,
+  targetFields,
 }: {
-  mappings: MappingItem[];
-  onUpdateMapping: (header: string, field: string) => void;
+  schemas: SchemaInfo[];
+  schemaId: string;
+  onSchemaChange: (id: string) => void;
+  headers: string[];
+  mapping: Record<string, string>;
+  confidence: Record<string, number>;
+  onChange: (source: string, target: string) => void;
+  unmappedRequired: string[];
+  targetFields: SchemaField[];
 }) {
   return (
     <div className="space-y-4">
-      <div className="flex justify-between items-center mb-2">
-        <h3 className="text-xs font-bold text-gray-500 uppercase tracking-wider">
-          Column & Header AI Alignment Matrix
-        </h3>
-        <span className="text-xs text-gray-400">
-          Canonical Synonyms: Arabic + English
-        </span>
-      </div>
+      <label className="text-xs font-semibold text-gray-600">
+        Target schema{' '}
+        <select
+          value={schemaId}
+          onChange={(e) => onSchemaChange(e.target.value)}
+          className="ml-1 px-2 py-1 border border-gray-300 rounded-lg text-xs"
+        >
+          {schemas.map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.name} v{s.version}
+            </option>
+          ))}
+        </select>
+      </label>
 
-      <div className="overflow-x-auto bg-white rounded-xl border border-gray-100 shadow-xs">
-        <table className="w-full text-xs text-left">
-          <thead className="bg-gray-50 text-gray-500 border-b border-gray-100 font-semibold uppercase text-[10px]">
+      {unmappedRequired.length > 0 && (
+        <p role="alert" className="p-3 bg-amber-50 border border-amber-200 text-amber-900 rounded-lg text-xs">
+          Required fields not mapped yet: <b>{unmappedRequired.join(', ')}</b>
+        </p>
+      )}
+
+      <div className="bg-white border border-gray-200 rounded-xl overflow-hidden">
+        <table className="min-w-full text-xs">
+          <thead className="bg-gray-50 text-gray-600">
             <tr>
-              <th className="p-3">Source Header</th>
-              <th className="p-3">Schema Target Field</th>
-              <th className="p-3">AI Confidence</th>
-              <th className="p-3">Match Status</th>
+              <th className="px-3 py-2 text-left font-semibold">Source column</th>
+              <th className="px-3 py-2 text-left font-semibold">Maps to</th>
+              <th className="px-3 py-2 text-left font-semibold">Suggestion confidence</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-gray-100">
-            {mappings.map((m) => (
-              <tr key={m.rawHeader} className="hover:bg-gray-50/50">
-                <td className="p-3 font-semibold text-gray-800">{m.rawHeader}</td>
-                <td className="p-3">
-                  <input
-                    type="text"
-                    value={m.mappedField}
-                    onChange={(e) => onUpdateMapping(m.rawHeader, e.target.value)}
-                    className="w-full px-2 py-1 border rounded bg-white text-gray-800 font-mono text-xs focus:ring-1 focus:ring-blue-500 focus:outline-none"
-                  />
-                </td>
-                <td className="p-3">
-                  <div className="flex items-center space-x-2">
-                    <div className="w-16 bg-gray-100 rounded-full h-1.5 overflow-hidden">
-                      <div
-                        className={`h-full rounded-full ${
-                          m.confidence >= 0.85
-                            ? 'bg-emerald-500'
-                            : m.confidence >= 0.5
-                            ? 'bg-amber-500'
-                            : 'bg-rose-500'
-                        }`}
-                        style={{ width: `${m.confidence * 100}%` }}
-                      ></div>
-                    </div>
-                    <span className="font-mono text-[10px] text-gray-500">
-                      {(m.confidence * 100).toFixed(0)}%
-                    </span>
-                  </div>
-                </td>
-                <td className="p-3">
-                  <span
-                    className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                      m.matchType === 'EXACT'
-                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                        : m.matchType === 'SYNONYM'
-                        ? 'bg-blue-50 text-blue-700 border border-blue-200'
-                        : m.matchType === 'AMBIGUOUS'
-                        ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                        : 'bg-rose-50 text-rose-700 border border-rose-200'
-                    }`}
-                  >
-                    {m.matchType}
-                  </span>
-                </td>
-              </tr>
-            ))}
+          <tbody className="divide-y">
+            {headers.map((h) => {
+              const target = mapping[h] ?? '';
+              const conf = confidence[h];
+              return (
+                <tr key={h}>
+                  <td className="px-3 py-2 font-medium text-gray-800">{h}</td>
+                  <td className="px-3 py-2">
+                    <select
+                      value={target}
+                      onChange={(e) => onChange(h, e.target.value)}
+                      className="px-2 py-1 border border-gray-300 rounded-lg"
+                    >
+                      <option value="">(ignore column)</option>
+                      {targetFields.map((f) => {
+                        const takenBy = Object.entries(mapping).find(([src, t]) => t === f.field_name && src !== h);
+                        return (
+                          <option key={f.field_name} value={f.field_name} disabled={Boolean(takenBy)}>
+                            {f.field_name}
+                            {f.is_required ? ' *' : ''}
+                            {takenBy ? ` (used by ${takenBy[0]})` : ''}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </td>
+                  <td className="px-3 py-2 text-gray-500">
+                    {conf !== undefined ? `${Math.round(conf * 100)}%` : target ? 'manual' : 'no suggestion'}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>
+      <p className="text-[11px] text-gray-400">* required field. Unmapped columns are kept as raw source values only.</p>
     </div>
   );
 }

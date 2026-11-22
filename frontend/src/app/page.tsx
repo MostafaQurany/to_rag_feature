@@ -11,15 +11,21 @@ export default function HomePage() {
           Intelligent Document Intelligence & Onboarding
         </h1>
         <p className="text-gray-600 mb-8">
-          Upload heterogeneous files (PDF, XLSX, DOCX), automatically map columns with AI,
-          validate with deterministic rules, and search with cited pgvector embeddings.
+          Import spreadsheets, map columns, validate with deterministic rules, approve as a human
+          reviewer, and search approved content with cited sources.
         </p>
         <div className="flex gap-4 justify-center">
           <Link
-            href="/import/wizard/job-demo-001"
+            href="/login"
             className="px-6 py-3 bg-blue-600 text-white rounded-lg font-medium hover:bg-blue-700 transition"
           >
-            Launch 8-Step Import Wizard
+            Sign in
+          </Link>
+          <Link
+            href="/import/wizard/new"
+            className="px-6 py-3 border border-gray-300 text-gray-700 rounded-lg font-medium hover:bg-gray-50 transition"
+          >
+            Start an import
           </Link>
         </div>
       </div>

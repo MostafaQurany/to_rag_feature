@@ -1,7 +1,7 @@
 """Integration tests for Phase 1: Authentication, Tenant Isolation & Secure File Upload."""
 
-import io
 import uuid
+
 import pytest
 from httpx import ASGITransport, AsyncClient
 

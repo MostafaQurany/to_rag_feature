@@ -6,6 +6,7 @@ different models are never compared with each other.
 
 import re
 import uuid
+from collections.abc import Sequence
 from typing import Any
 
 from pydantic import BaseModel
@@ -90,7 +91,7 @@ class HybridRetriever:
             )
         ).fetchall()
 
-        keyword_rows: list[Any] = []
+        keyword_rows: Sequence[Any] = []
         tsquery = build_tsquery(query)
         if tsquery:
             keyword_rows = (
@@ -129,18 +130,18 @@ class HybridRetriever:
 
         for rank, row in enumerate(keyword_rows, start=1):
             chunk_id = str(row[0])
-            chunk = merged.get(chunk_id)
-            if chunk is None:
-                chunk = RetrievedChunk(
+            hit = merged.get(chunk_id)
+            if hit is None:
+                hit = RetrievedChunk(
                     chunk_id=chunk_id,
                     content=row[1],
                     file_id=str(row[2]),
                     provenance=row[3] or {},
                     similarity_score=0.0,
                 )
-                merged[chunk_id] = chunk
-            chunk.keyword_hit = True
-            chunk.fused_score += 1.0 / (RRF_K + rank)
+                merged[chunk_id] = hit
+            hit.keyword_hit = True
+            hit.fused_score += 1.0 / (RRF_K + rank)
 
         ranked = sorted(merged.values(), key=lambda c: c.fused_score, reverse=True)
         return ranked[:top_k]

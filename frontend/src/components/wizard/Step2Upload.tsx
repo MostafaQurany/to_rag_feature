@@ -1,31 +1,26 @@
 'use client';
 
 import React, { useState } from 'react';
+import type { JobFile } from '@/lib/api';
 
-interface UploadedFileMeta {
-  id: string;
-  name: string;
-  size: string;
-  mime: string;
-  status: 'QUARANTINED' | 'VERIFIED' | 'REJECTED';
-  sha256: string;
+function formatSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
 }
 
 export default function Step2Upload({
   files,
-  onUploadSimulate,
+  onUpload,
+  disabled,
 }: {
-  files: UploadedFileMeta[];
-  onUploadSimulate: (file: File) => void;
+  files: JobFile[];
+  onUpload: (file: File) => void;
+  disabled: boolean;
 }) {
   const [dragOver, setDragOver] = useState(false);
 
-  const handleDrop = (e: React.DragEvent) => {
-    e.preventDefault();
-    setDragOver(false);
-    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      onUploadSimulate(e.dataTransfer.files[0]);
-    }
+  const pick = (list: FileList | null) => {
+    if (list && list[0] && !disabled) onUpload(list[0]);
   };
 
   return (
@@ -36,69 +31,54 @@ export default function Step2Upload({
           setDragOver(true);
         }}
         onDragLeave={() => setDragOver(false)}
-        onDrop={handleDrop}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragOver(false);
+          pick(e.dataTransfer.files);
+        }}
         className={`border-2 border-dashed rounded-xl p-8 text-center transition-all ${
           dragOver ? 'border-blue-500 bg-blue-50/50' : 'border-gray-200 bg-gray-50/50'
         }`}
       >
-        <div className="w-12 h-12 mx-auto mb-3 rounded-full bg-blue-100 text-blue-600 flex items-center justify-center font-bold">
-          ↑
-        </div>
-        <p className="text-sm font-semibold text-gray-700 mb-1">
-          Drag and drop files here, or browse
-        </p>
+        <p className="text-sm font-semibold text-gray-700 mb-1">Drag and drop an Excel file here, or browse</p>
         <p className="text-xs text-gray-400 mb-4">
-          Supported formats: PDF (native & scanned OCR), Excel (.xlsx), Word (.docx)
+          .xlsx up to 50 MB. Files are verified (signature, structure, size) before they are stored.
         </p>
-        <label className="cursor-pointer inline-block px-4 py-2 bg-white border border-gray-300 rounded-lg text-xs font-semibold text-gray-700 hover:bg-gray-50 shadow-sm">
-          Select Document
+        <label
+          className={`inline-block px-4 py-2 bg-white border border-gray-300 rounded-lg text-xs font-semibold text-gray-700 shadow-sm ${
+            disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer hover:bg-gray-50'
+          }`}
+        >
+          Select spreadsheet
           <input
             type="file"
             className="hidden"
-            accept=".pdf,.xlsx,.docx"
+            accept=".xlsx"
+            disabled={disabled}
             onChange={(e) => {
-              if (e.target.files && e.target.files[0]) {
-                onUploadSimulate(e.target.files[0]);
-              }
+              pick(e.target.files);
+              e.target.value = '';
             }}
           />
         </label>
       </div>
 
-      <div>
-        <h3 className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-3">
-          Quarantined Documents ({files.length})
-        </h3>
-        <div className="space-y-2">
+      {files.length > 0 && (
+        <div className="bg-white border border-gray-200 rounded-xl divide-y">
           {files.map((f) => (
-            <div
-              key={f.id}
-              className="flex items-center justify-between p-3 bg-white rounded-lg border border-gray-100 text-xs shadow-2xs"
-            >
-              <div className="flex items-center space-x-3">
-                <span className="font-bold text-gray-400">📄</span>
-                <div>
-                  <div className="font-semibold text-gray-800">{f.name}</div>
-                  <div className="text-gray-400 font-mono text-[10px]">
-                    SHA-256: {f.sha256.slice(0, 16)}... | {f.size}
-                  </div>
-                </div>
+            <div key={f.id} className="p-4 flex justify-between items-center text-sm">
+              <div>
+                <div className="font-semibold text-gray-800">{f.file_name}</div>
+                <div className="text-[11px] text-gray-400 font-mono truncate max-w-xl">sha256 {f.sha256_hash}</div>
               </div>
-              <span
-                className={`px-2.5 py-1 rounded-full text-[10px] font-bold ${
-                  f.status === 'VERIFIED'
-                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                    : f.status === 'QUARANTINED'
-                    ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                    : 'bg-rose-50 text-rose-700 border border-rose-200'
-                }`}
-              >
-                {f.status}
-              </span>
+              <div className="text-right text-xs text-gray-500">
+                <div>{formatSize(f.file_size_bytes)}</div>
+                <div className="font-semibold text-emerald-700">{f.quarantine_status}</div>
+              </div>
             </div>
           ))}
         </div>
-      </div>
+      )}
     </div>
   );
 }

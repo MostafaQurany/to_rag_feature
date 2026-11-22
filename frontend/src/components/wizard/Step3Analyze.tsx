@@ -1,68 +1,74 @@
 'use client';
 
 import React from 'react';
-
-interface AnalysisPreview {
-  fileId: string;
-  fileName: string;
-  docType: 'SPREADSHEET' | 'CONTRACT' | 'POLICY_DOC' | 'UNSTRUCTURED';
-  confidence: number;
-  extractedPages: number;
-  tablesDetected: number;
-  ocrApplied: boolean;
-}
+import type { JobAnalysis } from '@/lib/api';
 
 export default function Step3Analyze({
-  analyses,
+  analysis,
+  sheetName,
+  onSheetChange,
 }: {
-  analyses: AnalysisPreview[];
+  analysis: JobAnalysis;
+  sheetName: string;
+  onSheetChange: (name: string) => void;
 }) {
+  const sheet = analysis.sheets.find((s) => s.sheet_name === sheetName) ?? analysis.sheets[0];
+  if (!sheet) return <p className="text-sm text-gray-500">The file contains no sheets.</p>;
+
   return (
-    <div className="space-y-6">
-      <div className="bg-blue-50/60 border border-blue-200 rounded-xl p-4 flex items-center justify-between text-xs text-blue-900">
-        <div>
-          <span className="font-bold">Docling 2.x Neural Parser Active:</span> Deep layout analysis, multi-column reading order, and table bounding boxes extracted.
-        </div>
-        <span className="px-2 py-0.5 bg-blue-600 text-white font-bold rounded text-[10px]">
-          AST Ready
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center gap-4 text-sm">
+        <span className="font-semibold text-gray-800">{analysis.file_name}</span>
+        <label className="text-xs text-gray-600">
+          Sheet{' '}
+          <select
+            value={sheet.sheet_name}
+            onChange={(e) => onSheetChange(e.target.value)}
+            className="ml-1 px-2 py-1 border border-gray-300 rounded-lg text-xs"
+          >
+            {analysis.sheets.map((s) => (
+              <option key={s.sheet_name} value={s.sheet_name}>
+                {s.sheet_name} ({s.total_rows} rows)
+              </option>
+            ))}
+          </select>
+        </label>
+        <span className="text-xs text-gray-500">
+          {sheet.headers.length} columns, {sheet.total_rows} data rows
         </span>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {analyses.map((a) => (
-          <div
-            key={a.fileId}
-            className="p-4 bg-white rounded-xl border border-gray-100 shadow-xs space-y-3"
-          >
-            <div className="flex justify-between items-start">
-              <div>
-                <h4 className="font-semibold text-gray-900 text-sm">{a.fileName}</h4>
-                <span className="text-[10px] text-gray-400">UUID: {a.fileId.slice(0, 8)}...</span>
-              </div>
-              <span className="px-2 py-1 rounded bg-indigo-50 text-indigo-700 text-xs font-bold border border-indigo-200">
-                {a.docType} ({(a.confidence * 100).toFixed(0)}%)
-              </span>
-            </div>
-
-            <div className="grid grid-cols-3 gap-2 pt-2 border-t border-gray-50 text-center text-xs">
-              <div className="bg-gray-50 p-2 rounded">
-                <div className="text-gray-400 text-[10px]">Pages</div>
-                <div className="font-bold text-gray-800">{a.extractedPages}</div>
-              </div>
-              <div className="bg-gray-50 p-2 rounded">
-                <div className="text-gray-400 text-[10px]">Tables</div>
-                <div className="font-bold text-gray-800">{a.tablesDetected}</div>
-              </div>
-              <div className="bg-gray-50 p-2 rounded">
-                <div className="text-gray-400 text-[10px]">OCR</div>
-                <div className="font-bold text-emerald-600">
-                  {a.ocrApplied ? 'Tesseract' : 'Native Text'}
-                </div>
-              </div>
-            </div>
-          </div>
-        ))}
-      </div>
+      {sheet.total_rows === 0 ? (
+        <p className="p-4 bg-amber-50 border border-amber-200 text-amber-900 rounded-lg text-xs">
+          This sheet has no data rows. Choose another sheet.
+        </p>
+      ) : (
+        <div className="overflow-x-auto bg-white border border-gray-200 rounded-xl">
+          <table className="min-w-full text-xs">
+            <thead className="bg-gray-50 text-gray-600">
+              <tr>
+                {sheet.headers.map((h) => (
+                  <th key={h} className="px-3 py-2 text-left font-semibold whitespace-nowrap">
+                    {h}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y">
+              {sheet.preview_rows.map((row, i) => (
+                <tr key={i}>
+                  {sheet.headers.map((h) => (
+                    <td key={h} className="px-3 py-2 whitespace-nowrap text-gray-700">
+                      {row[h] === null || row[h] === undefined ? '' : String(row[h])}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="px-3 py-2 text-[11px] text-gray-400">Showing the first {sheet.preview_rows.length} rows.</p>
+        </div>
+      )}
     </div>
   );
 }

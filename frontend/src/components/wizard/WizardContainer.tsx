@@ -1,6 +1,24 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  ApiError,
+  analyzeJob,
+  approveJob,
+  correctRecord,
+  createJob,
+  getJob,
+  listSchemas,
+  listStaging,
+  processJob,
+  suggestMapping,
+  uploadFile,
+  type ApprovalResult,
+  type ImportJob,
+  type JobAnalysis,
+  type SchemaInfo,
+  type StagingRecord,
+} from '@/lib/api';
 import Step1Setup from './Step1Setup';
 import Step2Upload from './Step2Upload';
 import Step3Analyze from './Step3Analyze';
@@ -11,248 +29,376 @@ import Step7Approve from './Step7Approve';
 import Step8Complete from './Step8Complete';
 
 const WIZARD_STEPS = [
-  { id: 1, title: 'Setup', description: 'Select company and import strategy' },
-  { id: 2, title: 'Upload', description: 'Upload and quarantine files' },
-  { id: 3, title: 'Analyze', description: 'Docling layout, OCR & AST parsing' },
-  { id: 4, title: 'Map Fields', description: 'AI Schema & column mapping' },
-  { id: 5, title: 'Validate', description: 'Deterministic rules & cell audit' },
-  { id: 6, title: 'Preview', description: 'Diffs & change comparison' },
-  { id: 7, title: 'Approve', description: 'Human authorization gate' },
-  { id: 8, title: 'Complete', description: 'Commit to SQL & vector index' },
+  { id: 1, title: 'Setup', description: 'Name the import and choose its strategy' },
+  { id: 2, title: 'Upload', description: 'Upload and verify the spreadsheet' },
+  { id: 3, title: 'Analyze', description: 'Sheets, headers and a data preview' },
+  { id: 4, title: 'Map Fields', description: 'Choose the schema and map columns' },
+  { id: 5, title: 'Validate', description: 'Review rule results and correct cells' },
+  { id: 6, title: 'Preview', description: 'Summary before the approval gate' },
+  { id: 7, title: 'Approve', description: 'Human authorization' },
+  { id: 8, title: 'Complete', description: 'Result of the commit' },
 ];
 
+const POLL_MS = 1000;
+const POLL_MAX = 600;
+
+function message(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.status === 401) return 'Your session expired. Please sign in again.';
+    return err.message;
+  }
+  return 'Unexpected error.';
+}
+
 export default function WizardContainer({ jobId }: { jobId: string }) {
-  const [currentStep, setCurrentStep] = useState(1);
+  const [step, setStep] = useState(1);
+  const [maxStep, setMaxStep] = useState(1);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  // Wizard state across steps
-  const [title, setTitle] = useState('Loan Portfolio Onboarding');
-  const [importMode, setImportMode] = useState('DELTA');
+  const [title, setTitle] = useState('');
+  const [importMode, setImportMode] = useState<'DELTA' | 'FULL_SNAPSHOT'>('DELTA');
+  const [job, setJob] = useState<ImportJob | null>(null);
 
-  const [files, setFiles] = useState([
-    {
-      id: 'file-01',
-      name: 'customers_batch_2026.xlsx',
-      size: '2.4 MB',
-      mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      status: 'VERIFIED' as const,
-      sha256: '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08',
-    },
-    {
-      id: 'file-02',
-      name: 'loan_contracts_terms.pdf',
-      size: '1.1 MB',
-      mime: 'application/pdf',
-      status: 'VERIFIED' as const,
-      sha256: '5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8',
-    },
-  ]);
+  const [analysis, setAnalysis] = useState<JobAnalysis | null>(null);
+  const [sheetName, setSheetName] = useState<string | null>(null);
+  const [schemas, setSchemas] = useState<SchemaInfo[]>([]);
+  const [schemaId, setSchemaId] = useState('');
+  const [mapping, setMapping] = useState<Record<string, string>>({});
+  const [confidence, setConfidence] = useState<Record<string, number>>({});
 
-  const [analyses] = useState([
-    {
-      fileId: 'file-01',
-      fileName: 'customers_batch_2026.xlsx',
-      docType: 'SPREADSHEET' as const,
-      confidence: 0.98,
-      extractedPages: 1,
-      tablesDetected: 1,
-      ocrApplied: false,
-    },
-    {
-      fileId: 'file-02',
-      fileName: 'loan_contracts_terms.pdf',
-      docType: 'CONTRACT' as const,
-      confidence: 0.94,
-      extractedPages: 12,
-      tablesDetected: 4,
-      ocrApplied: false,
-    },
-  ]);
-
-  const [mappings, setMappings] = useState([
-    { rawHeader: 'الرقم القومي', mappedField: 'national_id', confidence: 0.99, matchType: 'SYNONYM' as const },
-    { rawHeader: 'اسم العميل', mappedField: 'full_name', confidence: 0.95, matchType: 'SYNONYM' as const },
-    { rawHeader: 'قيمة التمويل', mappedField: 'principal_amount', confidence: 0.92, matchType: 'SYNONYM' as const },
-    { rawHeader: 'تاريخ الصرف', mappedField: 'disbursement_date', confidence: 0.96, matchType: 'SYNONYM' as const },
-    { rawHeader: 'الحالة', mappedField: 'status', confidence: 0.88, matchType: 'EXACT' as const },
-  ]);
-
-  const [stagingRows, setStagingRows] = useState([
-    {
-      rowId: 'row-1',
-      sourceRow: 2,
-      data: { full_name: 'شركة النور للمقاولات', principal_amount: '500000.00' },
-      isValid: true,
-      errors: [],
-    },
-    {
-      rowId: 'row-2',
-      sourceRow: 3,
-      data: { full_name: 'أحمد محمود علي', principal_amount: '125000.50' },
-      isValid: true,
-      errors: [],
-    },
-    {
-      rowId: 'row-3',
-      sourceRow: 4,
-      data: { full_name: 'مؤسسة السلام', principal_amount: '75000.00' },
-      isValid: true,
-      errors: [],
-    },
-  ]);
-
-  const [approvalComment, setApprovalComment] = useState('Audited and verified against bank statements.');
+  const [records, setRecords] = useState<StagingRecord[]>([]);
   const [hasAgreed, setHasAgreed] = useState(false);
+  const [needsDeletionConfirm, setNeedsDeletionConfirm] = useState(false);
+  const [confirmDeletions, setConfirmDeletions] = useState(false);
+  const [approval, setApproval] = useState<ApprovalResult | null>(null);
 
-  const handleUpdateMapping = (header: string, field: string) => {
-    setMappings((prev) =>
-      prev.map((m) => (m.rawHeader === header ? { ...m, mappedField: field } : m))
-    );
-  };
+  const committed = approval !== null || job?.status === 'COMMITTED';
 
-  const handleCellEdit = (rowId: string, field: string, val: any) => {
-    setStagingRows((prev) =>
-      prev.map((r) =>
-        r.rowId === rowId ? { ...r, data: { ...r.data, [field]: val } } : r
-      )
-    );
-  };
+  const goto = useCallback((n: number) => {
+    setStep(n);
+    setMaxStep((m) => Math.max(m, n));
+    setError(null);
+  }, []);
 
-  const handleSimulateUpload = (file: File) => {
-    const newFile = {
-      id: `file-${Date.now()}`,
-      name: file.name,
-      size: `${(file.size / 1024).toFixed(1)} KB`,
-      mime: file.type || 'application/octet-stream',
-      status: 'VERIFIED' as const,
-      sha256: 'a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0',
+  const refreshJob = useCallback(async (id: string) => {
+    const j = await getJob(id);
+    setJob(j);
+    return j;
+  }, []);
+
+  // Resume an existing job
+  useEffect(() => {
+    if (jobId === 'new') return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const j = await getJob(jobId);
+        if (cancelled) return;
+        setJob(j);
+        setTitle(j.title);
+        setImportMode(j.import_mode);
+        if (j.status === 'STAGING') {
+          setRecords(await listStaging(j.id));
+          goto(5);
+        } else if (j.status === 'COMMITTED') {
+          goto(8);
+        } else if (j.status === 'FAILED') {
+          setError(j.error_message ?? 'Processing failed.');
+          goto(j.files.length ? 4 : 2);
+        } else {
+          goto(j.files.length ? 3 : 2);
+        }
+      } catch (err) {
+        if (!cancelled) setError(message(err));
+      }
+    })();
+    return () => {
+      cancelled = true;
     };
-    setFiles((prev) => [...prev, newFile]);
+  }, [jobId, goto]);
+
+  const run = async (fn: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await fn();
+    } catch (err) {
+      setError(message(err));
+    } finally {
+      setBusy(false);
+    }
   };
+
+  const loadSuggestions = useCallback(
+    async (schema: string, headers: string[]) => {
+      const res = await suggestMapping(schema, headers);
+      const next: Record<string, string> = {};
+      const conf: Record<string, number> = {};
+      for (const m of res.mappings) {
+        if (m.target_field) {
+          next[m.source_column] = m.target_field;
+          conf[m.source_column] = m.confidence;
+        }
+      }
+      setMapping(next);
+      setConfidence(conf);
+    },
+    [],
+  );
+
+  const currentSheet = useMemo(
+    () => analysis?.sheets.find((s) => s.sheet_name === sheetName) ?? analysis?.sheets[0] ?? null,
+    [analysis, sheetName],
+  );
+  const currentSchema = schemas.find((s) => s.id === schemaId) ?? null;
+
+  const unmappedRequired = useMemo(() => {
+    if (!currentSchema) return [] as string[];
+    const mapped = new Set(Object.values(mapping));
+    return currentSchema.fields.filter((f) => f.is_required && !mapped.has(f.field_name)).map((f) => f.field_name);
+  }, [currentSchema, mapping]);
+
+  const criticalCount = records.filter((r) => r.validation_status === 'CRITICAL_ERROR').length;
+  const warningCount = records.filter((r) => r.validation_status === 'WARNING').length;
+
+  /* ---------------- step actions ---------------- */
+
+  const next = () =>
+    run(async () => {
+      if (step === 1) {
+        if (!title.trim()) throw new ApiError(0, 'Enter a title for this import.');
+        if (!job) {
+          const created = await createJob(title.trim(), importMode);
+          setJob(created);
+          window.history.replaceState(null, '', `/import/wizard/${created.id}`);
+        }
+        goto(2);
+      } else if (step === 2) {
+        if (!job) return;
+        const j = await refreshJob(job.id);
+        if (!j.files.length) throw new ApiError(0, 'Upload an .xlsx file first.');
+        const a = await analyzeJob(job.id);
+        setAnalysis(a);
+        setSheetName((prev) => prev ?? a.sheets[0]?.sheet_name ?? null);
+        goto(3);
+      } else if (step === 3) {
+        if (!currentSheet) throw new ApiError(0, 'No sheet found in the file.');
+        const list = schemas.length ? schemas : await listSchemas();
+        setSchemas(list);
+        const chosen = schemaId || list[0]?.id || '';
+        if (!chosen) throw new ApiError(0, 'No schema is defined for this company yet.');
+        setSchemaId(chosen);
+        await loadSuggestions(chosen, currentSheet.headers);
+        goto(4);
+      } else if (step === 4) {
+        if (!job || !schemaId) return;
+        if (unmappedRequired.length) {
+          throw new ApiError(0, `Map the required fields first: ${unmappedRequired.join(', ')}`);
+        }
+        await processJob(job.id, { schema_id: schemaId, mapping, sheet_name: currentSheet?.sheet_name ?? null });
+        let status = 'QUEUED';
+        for (let i = 0; i < POLL_MAX; i++) {
+          const j = await refreshJob(job.id);
+          status = j.status;
+          if (status === 'STAGING' || status === 'FAILED') {
+            if (status === 'FAILED') throw new ApiError(0, j.error_message ?? 'Processing failed.');
+            break;
+          }
+          await new Promise((r) => setTimeout(r, POLL_MS));
+        }
+        if (status !== 'STAGING') throw new ApiError(0, 'Processing is taking too long. Reopen this job later.');
+        setRecords(await listStaging(job.id));
+        goto(5);
+      } else if (step === 5) {
+        if (criticalCount > 0) throw new ApiError(0, `${criticalCount} rows still have blocking errors.`);
+        goto(6);
+      } else if (step === 6) {
+        goto(7);
+      } else if (step === 7) {
+        if (!job) return;
+        try {
+          const res = await approveJob(job.id, confirmDeletions);
+          setApproval(res);
+          await refreshJob(job.id);
+          goto(8);
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 409 && err.message.includes('confirm_deletions')) {
+            setNeedsDeletionConfirm(true);
+          }
+          throw err;
+        }
+      }
+    });
+
+  const onUpload = (file: File) =>
+    run(async () => {
+      if (!job) throw new ApiError(0, 'Create the import first.');
+      if (!file.name.toLowerCase().endsWith('.xlsx')) {
+        throw new ApiError(0, 'Only .xlsx spreadsheets can be imported into staging.');
+      }
+      await uploadFile(job.id, file);
+      await refreshJob(job.id);
+    });
+
+  const onCellEdit = async (recordId: string, field: string, value: string): Promise<string | null> => {
+    if (!job) return 'No job.';
+    try {
+      const updated = await correctRecord(job.id, recordId, field, value, 'Manual review correction');
+      setRecords((prev) => prev.map((r) => (r.id === recordId ? updated : r)));
+      return null;
+    } catch (err) {
+      return message(err);
+    }
+  };
+
+  const onSchemaChange = (id: string) =>
+    run(async () => {
+      setSchemaId(id);
+      if (currentSheet) await loadSuggestions(id, currentSheet.headers);
+    });
+
+  const canContinue =
+    !busy &&
+    !committed &&
+    (step !== 7 || hasAgreed) &&
+    !(step === 2 && !(job && job.files.length)) &&
+    !(step === 4 && unmappedRequired.length > 0) &&
+    !(step === 5 && criticalCount > 0);
 
   return (
     <div className="max-w-6xl mx-auto p-6 bg-white rounded-xl shadow-sm border border-gray-100">
-      <div className="mb-8 border-b pb-4 flex justify-between items-center">
-        <div>
-          <h1 className="text-2xl font-bold text-gray-900">8-Step Data Import Wizard</h1>
-          <p className="text-xs text-gray-500 mt-1">Active Job ID: <span className="font-mono text-gray-700">{jobId}</span></p>
-        </div>
-        <span className="px-3 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-full text-xs font-semibold">
-          Tenant Isolated
-        </span>
+      <div className="mb-8 border-b pb-4">
+        <h1 className="text-2xl font-bold text-gray-900">Data Import Wizard</h1>
+        <p className="text-xs text-gray-500 mt-1">
+          Job: <span className="font-mono text-gray-700">{job?.id ?? 'not created yet'}</span>
+          {job && <span className="ml-3 px-2 py-0.5 bg-gray-100 rounded text-gray-600">{job.status}</span>}
+        </p>
       </div>
 
-      {/* Stepper Header */}
       <div className="grid grid-cols-4 md:grid-cols-8 gap-2 mb-8">
-        {WIZARD_STEPS.map((step) => {
-          const isActive = step.id === currentStep;
-          const isPassed = step.id < currentStep;
+        {WIZARD_STEPS.map((s) => {
+          const reachable = s.id <= maxStep && !(committed && s.id < 8) && !busy;
+          const isActive = s.id === step;
+          const isPassed = s.id < step;
           return (
-            <div
-              key={step.id}
-              onClick={() => setCurrentStep(step.id)}
-              className={`cursor-pointer p-2 rounded-lg text-center border transition-all ${
+            <button
+              key={s.id}
+              disabled={!reachable}
+              onClick={() => goto(s.id)}
+              className={`p-2 rounded-lg text-center border transition-all disabled:cursor-not-allowed ${
                 isActive
-                  ? 'border-blue-600 bg-blue-50 text-blue-700 font-semibold shadow-xs'
+                  ? 'border-blue-600 bg-blue-50 text-blue-700 font-semibold'
                   : isPassed
                   ? 'border-emerald-500 bg-emerald-50 text-emerald-700'
-                  : 'border-gray-200 text-gray-400 hover:border-gray-300'
+                  : 'border-gray-200 text-gray-400'
               }`}
             >
-              <div className="text-[10px] uppercase tracking-wider font-bold">Step {step.id}</div>
-              <div className="text-xs truncate">{step.title}</div>
-            </div>
+              <div className="text-[10px] uppercase tracking-wider font-bold">Step {s.id}</div>
+              <div className="text-xs truncate">{s.title}</div>
+            </button>
           );
         })}
       </div>
 
-      {/* Active Step Canvas */}
       <div className="p-6 bg-gray-50/50 rounded-xl border border-gray-200 min-h-[380px] flex flex-col justify-between">
         <div>
           <div className="mb-6">
             <h2 className="text-lg font-bold text-gray-800">
-              Step {currentStep}: {WIZARD_STEPS[currentStep - 1].title}
+              Step {step}: {WIZARD_STEPS[step - 1].title}
             </h2>
-            <p className="text-xs text-gray-500">
-              {WIZARD_STEPS[currentStep - 1].description}
-            </p>
+            <p className="text-xs text-gray-500">{WIZARD_STEPS[step - 1].description}</p>
           </div>
 
-          {currentStep === 1 && (
+          {error && (
+            <div role="alert" className="mb-4 p-3 bg-red-50 border border-red-200 text-red-800 rounded-lg text-xs">
+              {error}
+            </div>
+          )}
+          {busy && <div className="mb-4 text-xs text-blue-700">Working…</div>}
+
+          {step === 1 && (
             <Step1Setup
               title={title}
               setTitle={setTitle}
               importMode={importMode}
               setImportMode={setImportMode}
+              locked={job !== null}
             />
           )}
-
-          {currentStep === 2 && (
-            <Step2Upload
-              files={files}
-              onUploadSimulate={handleSimulateUpload}
-            />
+          {step === 2 && <Step2Upload files={job?.files ?? []} onUpload={onUpload} disabled={busy || !job} />}
+          {step === 3 && analysis && (
+            <Step3Analyze analysis={analysis} sheetName={currentSheet?.sheet_name ?? ''} onSheetChange={setSheetName} />
           )}
-
-          {currentStep === 3 && (
-            <Step3Analyze analyses={analyses} />
-          )}
-
-          {currentStep === 4 && (
+          {step === 4 && currentSheet && (
             <Step4Mapping
-              mappings={mappings}
-              onUpdateMapping={handleUpdateMapping}
+              schemas={schemas}
+              schemaId={schemaId}
+              onSchemaChange={onSchemaChange}
+              headers={currentSheet.headers}
+              mapping={mapping}
+              confidence={confidence}
+              onChange={(src, target) =>
+                setMapping((m) => {
+                  const copy = { ...m };
+                  if (target) copy[src] = target;
+                  else delete copy[src];
+                  return copy;
+                })
+              }
+              unmappedRequired={unmappedRequired}
+              targetFields={currentSchema?.fields ?? []}
             />
           )}
-
-          {currentStep === 5 && (
-            <Step5Validate
-              qualityScore={0.96}
-              stagingRows={stagingRows}
-              onCellEdit={handleCellEdit}
-            />
-          )}
-
-          {currentStep === 6 && (
+          {step === 5 && <Step5Validate records={records} onCellEdit={onCellEdit} quality={job?.quality ?? null} />}
+          {step === 6 && (
             <Step6Preview
-              diff={{ newCount: 3, unchangedCount: 15, updatedCount: 2 }}
+              total={records.length}
+              valid={records.filter((r) => r.validation_status === 'VALID').length}
+              warning={warningCount}
+              critical={criticalCount}
+              importMode={job?.import_mode ?? importMode}
             />
           )}
-
-          {currentStep === 7 && (
+          {step === 7 && (
             <Step7Approve
-              approverEmail="admin@company.com"
-              comment={approvalComment}
-              setComment={setApprovalComment}
               hasAgreed={hasAgreed}
               setHasAgreed={setHasAgreed}
+              recordCount={records.length}
+              warningCount={warningCount}
+              importMode={job?.import_mode ?? importMode}
+              needsDeletionConfirm={needsDeletionConfirm}
+              confirmDeletions={confirmDeletions}
+              setConfirmDeletions={setConfirmDeletions}
             />
           )}
-
-          {currentStep === 8 && (
-            <Step8Complete
-              committedCount={stagingRows.length}
-              indexedChunks={18}
-              durationSec={4.2}
-            />
-          )}
+          {step === 8 && <Step8Complete result={approval} jobStatus={job?.status ?? ''} />}
         </div>
 
-        {/* Step Navigation Controls */}
         <div className="flex justify-between items-center mt-8 pt-4 border-t border-gray-200">
           <button
-            disabled={currentStep === 1}
-            onClick={() => setCurrentStep((prev) => Math.max(1, prev - 1))}
-            className="px-4 py-2 border rounded-lg text-xs font-semibold text-gray-600 disabled:opacity-40 hover:bg-white transition-colors"
+            disabled={step === 1 || busy || committed}
+            onClick={() => goto(Math.max(1, step - 1))}
+            className="px-4 py-2 border rounded-lg text-xs font-semibold text-gray-600 disabled:opacity-40 hover:bg-white"
           >
             Previous
           </button>
-          <button
-            disabled={currentStep === 8 || (currentStep === 7 && !hasAgreed)}
-            onClick={() => setCurrentStep((prev) => Math.min(8, prev + 1))}
-            className="px-5 py-2 bg-blue-600 text-white rounded-lg text-xs font-semibold disabled:opacity-40 hover:bg-blue-700 shadow-xs transition-colors"
-          >
-            {currentStep === 7 ? 'Authorize & Commit Production Data' : 'Continue to Next Step'}
-          </button>
+          {step < 8 && (
+            <button
+              disabled={!canContinue}
+              onClick={next}
+              className="px-5 py-2 bg-blue-600 text-white rounded-lg text-xs font-semibold disabled:opacity-40 hover:bg-blue-700"
+            >
+              {step === 1 && !job && 'Create import'}
+              {step === 1 && job && 'Continue'}
+              {step === 2 && 'Analyze file'}
+              {step === 3 && 'Continue to mapping'}
+              {step === 4 && 'Process & validate'}
+              {step === 5 && 'Continue'}
+              {step === 6 && 'Continue to approval'}
+              {step === 7 && 'Authorize & commit'}
+            </button>
+          )}
         </div>
       </div>
     </div>

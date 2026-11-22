@@ -2,6 +2,7 @@
 
 import uuid
 from typing import Any
+
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -9,8 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.v1.utils import parse_uuid as _parse_uuid
 from src.core.database import get_db_session
-from src.knowledge.indexing import index_committed_job
 from src.core.security import TokenData, get_current_user, require_roles
+from src.knowledge.indexing import index_committed_job
 from src.storage.models import StagingRecord
 from src.storage.versioning import DeletionsNotConfirmedError, DuplicateKeyError
 from src.validation.approval_workflow import (

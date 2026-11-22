@@ -1,7 +1,7 @@
 """Document Classification Service: Identifies business document types and schemas."""
 
 import json
-from typing import Any
+
 from pydantic import BaseModel, Field
 
 from src.core.llm_provider import BaseLLMProvider, get_llm_provider

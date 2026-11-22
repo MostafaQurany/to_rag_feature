@@ -6,6 +6,7 @@ without polluting core onboarding database tables.
 
 from decimal import Decimal
 from typing import Any
+
 from pydantic import BaseModel, Field
 
 

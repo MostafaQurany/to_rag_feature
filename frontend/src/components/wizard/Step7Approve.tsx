@@ -3,58 +3,61 @@
 import React from 'react';
 
 export default function Step7Approve({
-  approverEmail,
-  comment,
-  setComment,
   hasAgreed,
   setHasAgreed,
+  recordCount,
+  warningCount,
+  importMode,
+  needsDeletionConfirm,
+  confirmDeletions,
+  setConfirmDeletions,
 }: {
-  approverEmail: string;
-  comment: string;
-  setComment: (val: string) => void;
   hasAgreed: boolean;
-  setHasAgreed: (val: boolean) => void;
+  setHasAgreed: (v: boolean) => void;
+  recordCount: number;
+  warningCount: number;
+  importMode: 'DELTA' | 'FULL_SNAPSHOT';
+  needsDeletionConfirm: boolean;
+  confirmDeletions: boolean;
+  setConfirmDeletions: (v: boolean) => void;
 }) {
   return (
-    <div className="space-y-6">
-      <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-amber-900 text-xs">
-        <span className="font-bold">Human Sign-off Mandatory:</span> Extracted data remains locked in staging and is never published or committed into the production entity database or RAG vector index without explicit authorized approval.
+    <div className="space-y-4 max-w-2xl">
+      <div className="p-4 bg-white border border-gray-200 rounded-xl text-sm text-gray-700">
+        You are about to commit <b>{recordCount}</b> staged records to production
+        {warningCount > 0 && (
+          <>
+            , including <b>{warningCount}</b> with warnings you have reviewed
+          </>
+        )}
+        . Approved content also becomes searchable in the knowledge base. This action cannot be repeated for this
+        job.
       </div>
 
-      <div className="bg-white p-5 rounded-xl border border-gray-100 shadow-xs space-y-4">
-        <div>
-          <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-1">
-            Authorizing User
-          </label>
-          <div className="text-sm font-semibold text-gray-800">{approverEmail}</div>
-        </div>
-
-        <div>
-          <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-1">
-            Audit Trail & Approval Notes
-          </label>
-          <textarea
-            rows={3}
-            value={comment}
-            onChange={(e) => setComment(e.target.value)}
-            placeholder="Add compliance notes or sign-off remarks..."
-            className="w-full p-3 border rounded-lg text-xs text-gray-800 focus:ring-1 focus:ring-blue-500 focus:outline-none"
-          ></textarea>
-        </div>
-
-        <div className="flex items-center space-x-2 pt-2">
+      {needsDeletionConfirm && importMode === 'FULL_SNAPSHOT' && (
+        <label className="flex gap-3 p-4 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900 cursor-pointer">
           <input
             type="checkbox"
-            id="agreement"
-            checked={hasAgreed}
-            onChange={(e) => setHasAgreed(e.target.checked)}
-            className="w-4 h-4 rounded text-blue-600 focus:ring-blue-500 cursor-pointer"
+            checked={confirmDeletions}
+            onChange={(e) => setConfirmDeletions(e.target.checked)}
+            className="mt-0.5"
           />
-          <label htmlFor="agreement" className="text-xs text-gray-700 font-medium cursor-pointer">
-            I certify that all mapped records, decimal calculations, and cell overrides have been inspected and meet compliance requirements.
-          </label>
-        </div>
-      </div>
+          <span>
+            Existing records that are not present in this full snapshot will be <b>retired</b> (kept in history, no
+            longer current). I confirm this.
+          </span>
+        </label>
+      )}
+
+      <label className="flex gap-3 text-xs text-gray-700 cursor-pointer">
+        <input
+          type="checkbox"
+          checked={hasAgreed}
+          onChange={(e) => setHasAgreed(e.target.checked)}
+          className="mt-0.5"
+        />
+        <span>I have reviewed the validation results and authorize committing this data.</span>
+      </label>
     </div>
   );
 }

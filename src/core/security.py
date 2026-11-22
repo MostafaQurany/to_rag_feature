@@ -12,7 +12,6 @@ from pydantic import BaseModel
 
 from src.core.config import settings
 
-
 ph = PasswordHasher()
 security_bearer = HTTPBearer()
 

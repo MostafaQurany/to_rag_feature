@@ -1,8 +1,8 @@
 """Unit tests for Phase 9: External Loan Adapter & Signed Webhook Publisher."""
 
-from decimal import Decimal
 import json
-import pytest
+from decimal import Decimal
+
 from src.integrations.loan_adapter import LoanAdapter
 from src.integrations.webhooks import WebhookEvent, WebhookPublisher
 
