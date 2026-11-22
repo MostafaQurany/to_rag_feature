@@ -142,3 +142,23 @@ ngrok http 3100
 ```
 
 Send the printed `https://...ngrok-free...` link. The first visit shows ngrok's interstitial page (one click). Anyone with the link can reach the login page and register a company, so stop the tunnel when the demo ends.
+
+## Questions over spreadsheet data (exact answers)
+
+`POST /api/v1/knowledge/query` routes analytical questions (counts, sums, averages, highest/lowest,
+"above X", "list all ...") to **exact SQL** over the committed records. The LLM only translates the
+question into a small JSON spec; the spec is validated against the tenant's schemas (unknown fields,
+bad values or wrong operators are rejected) and run as a parameterised query, so the numbers come
+from the database. The response has `method: "structured_sql"` and a note; lists say when they are
+partial. Everything else (policies, contracts, PDFs) goes through hybrid retrieval and, when the
+answer comes from the top rows of a spreadsheet, says so in `note`.
+
+## Docker image for the API and worker
+
+```powershell
+$env:JWT_SECRET_KEY = "<long random string>"
+docker compose -f docker/docker-compose.yml --profile app up -d --build
+```
+
+Ollama stays on the host (`OLLAMA_BASE_URL`, default `http://host.docker.internal:11434`). The image
+build has not been run end to end yet in this repository's CI.
