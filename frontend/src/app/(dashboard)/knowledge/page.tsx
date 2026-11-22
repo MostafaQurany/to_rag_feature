@@ -1,7 +1,19 @@
 'use client';
 
-import React, { useState } from 'react';
-import { ApiError, getToken, queryKnowledge, type Citation } from '@/lib/api';
+import React, { useEffect, useState } from 'react';
+import {
+  ApiError,
+  deleteKnowledgeFile,
+  getToken,
+  listKnowledgeFiles,
+  publishFile,
+  queryKnowledge,
+  unpublishFile,
+  uploadDocument,
+  type Citation,
+  type KnowledgeFile,
+} from '@/lib/api';
+import { useSession } from '@/lib/session';
 
 interface SearchResult {
   query: string;
@@ -31,6 +43,45 @@ export default function KnowledgePage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [results, setResults] = useState<SearchResult[]>([]);
+  const { isAdmin } = useSession();
+  const [files, setFiles] = useState<KnowledgeFile[]>([]);
+  const [docBusy, setDocBusy] = useState(false);
+  const [docError, setDocError] = useState<string | null>(null);
+
+  const refreshFiles = async () => {
+    try {
+      setFiles(await listKnowledgeFiles());
+    } catch (err) {
+      setDocError(describeError(err));
+    }
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    listKnowledgeFiles()
+      .then((f) => {
+        if (!cancelled) setFiles(f);
+      })
+      .catch((err) => {
+        if (!cancelled) setDocError(describeError(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const docAction = async (fn: () => Promise<unknown>) => {
+    setDocBusy(true);
+    setDocError(null);
+    try {
+      await fn();
+      await refreshFiles();
+    } catch (err) {
+      setDocError(describeError(err));
+    } finally {
+      setDocBusy(false);
+    }
+  };
 
   const handleSearch = async (searchQuery: string) => {
     const q = searchQuery.trim();
@@ -73,6 +124,85 @@ export default function KnowledgePage() {
           البحث في المستندات المعتمدة مع استخراج الإجابات الموثقة بأرقام الصفحات والمصدر.
         </p>
       </div>
+
+      <section className="bg-white p-4 rounded-2xl border border-gray-200 shadow-sm space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-bold text-gray-800">Documents (PDF / DOCX)</h2>
+          <label
+            className={`px-3 py-1.5 border rounded-lg text-xs font-semibold ${
+              docBusy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer hover:bg-gray-50'
+            }`}
+          >
+            {docBusy ? 'Working…' : 'Upload document'}
+            <input
+              type="file"
+              accept=".pdf,.docx"
+              className="hidden"
+              disabled={docBusy}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                if (file) void docAction(() => uploadDocument(file));
+              }}
+            />
+          </label>
+        </div>
+        <p className="text-[11px] text-gray-500">
+          Uploaded documents are parsed (OCR for scans) and indexed, but stay invisible to search until they are
+          published.
+        </p>
+        {docError && (
+          <div role="alert" className="p-3 bg-red-50 border border-red-200 text-red-800 rounded-lg text-xs">
+            {docError}
+          </div>
+        )}
+        {files.length === 0 ? (
+          <p className="text-xs text-gray-400">No documents uploaded yet.</p>
+        ) : (
+          <ul className="divide-y text-xs">
+            {files.map((f) => {
+              const live = f.chunks > 0 && f.published_chunks === f.chunks;
+              return (
+                <li key={f.id} className="py-2 flex items-center justify-between gap-3">
+                  <span>
+                    <span className="font-medium text-gray-800">{f.file_name}</span>
+                    <span className="ml-2 text-gray-400">{f.chunks} chunks</span>
+                    <span
+                      className={`ml-2 px-1.5 py-0.5 rounded font-semibold ${
+                        live ? 'bg-emerald-50 text-emerald-700' : 'bg-gray-100 text-gray-600'
+                      }`}
+                    >
+                      {live ? 'published' : 'not published'}
+                    </span>
+                  </span>
+                  <span className="flex gap-3">
+                    <button
+                      disabled={docBusy || f.chunks === 0}
+                      onClick={() => docAction(() => (live ? unpublishFile(f.id) : publishFile(f.id)))}
+                      className="text-blue-700 hover:underline disabled:opacity-40"
+                    >
+                      {live ? 'revoke' : 'publish'}
+                    </button>
+                    {isAdmin && (
+                      <button
+                        disabled={docBusy}
+                        onClick={() => {
+                          if (window.confirm(`Delete ${f.file_name} and its search index?`)) {
+                            void docAction(() => deleteKnowledgeFile(f.id));
+                          }
+                        }}
+                        className="text-red-700 hover:underline disabled:opacity-40"
+                      >
+                        delete
+                      </button>
+                    )}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
 
       <div className="bg-white p-4 rounded-2xl border border-gray-200 shadow-sm space-y-3">
         <div className="flex gap-2">

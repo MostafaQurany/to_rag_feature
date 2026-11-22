@@ -5,7 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, select, update
+from sqlalchemy import case, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.v1.utils import parse_uuid
@@ -55,6 +55,45 @@ async def _get_file(db: AsyncSession, current_user: TokenData, file_id: str) -> 
     if not file_row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
     return file_row
+
+
+class FileSummary(BaseModel):
+    id: str
+    file_name: str
+    file_size_bytes: int
+    chunks: int
+    published_chunks: int
+
+
+@router.get("/files", response_model=list[FileSummary])
+async def list_document_files(
+    current_user: TokenData = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Uploaded documents (not spreadsheets) with their indexing and publication state."""
+    published = func.coalesce(func.sum(case((DocumentChunk.is_published.is_(True), 1), else_=0)), 0)
+    rows = (
+        await db.execute(
+            select(DocumentFile, func.count(DocumentChunk.id), published)
+            .outerjoin(DocumentChunk, DocumentChunk.file_id == DocumentFile.id)
+            .where(
+                DocumentFile.tenant_id == uuid.UUID(current_user.tenant_id),
+                DocumentFile.detected_type != "SPREADSHEET",
+            )
+            .group_by(DocumentFile.id)
+            .order_by(DocumentFile.created_at.desc())
+        )
+    ).all()
+    return [
+        FileSummary(
+            id=str(f.id),
+            file_name=f.file_name,
+            file_size_bytes=f.file_size_bytes,
+            chunks=int(chunks),
+            published_chunks=int(pub),
+        )
+        for f, chunks, pub in rows
+    ]
 
 
 @router.post("/query", response_model=CitedAnswer)

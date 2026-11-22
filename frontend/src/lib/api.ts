@@ -436,3 +436,35 @@ export const createWebhook = (url: string, events: string[]) =>
 export const deleteWebhook = (id: string) =>
   apiFetch<{ status: string }>(`/settings/webhooks/${id}`, { method: 'DELETE' });
 export const listDeliveries = () => apiFetch<WebhookDelivery[]>('/settings/webhooks/deliveries');
+
+
+/* ---------- Documents (PDF / DOCX) ---------- */
+
+export interface KnowledgeFile {
+  id: string;
+  file_name: string;
+  file_size_bytes: number;
+  chunks: number;
+  published_chunks: number;
+}
+
+export const listKnowledgeFiles = () => apiFetch<KnowledgeFile[]>('/knowledge/files');
+export const indexFile = (id: string) =>
+  apiFetch<{ chunks: number }>(`/knowledge/files/${id}/index`, { method: 'POST' });
+export const publishFile = (id: string) =>
+  apiFetch<{ chunks: number }>(`/knowledge/files/${id}/publish`, { method: 'POST' });
+export const unpublishFile = (id: string) =>
+  apiFetch<{ chunks: number }>(`/knowledge/files/${id}/unpublish`, { method: 'POST' });
+export const deleteKnowledgeFile = (id: string) =>
+  apiFetch<{ status: string }>(`/knowledge/files/${id}`, { method: 'DELETE' });
+
+/** Upload a document: create a holding job, verify + store the file, then parse and embed it. */
+export async function uploadDocument(file: File): Promise<KnowledgeFile> {
+  const job = await createJob(`Document: ${file.name}`, 'DELTA');
+  const stored = await uploadFile(job.id, file);
+  await indexFile(stored.id);
+  const all = await listKnowledgeFiles();
+  const found = all.find((f) => f.id === stored.id);
+  if (!found) throw new ApiError(0, 'Document was stored but is not listed.');
+  return found;
+}
