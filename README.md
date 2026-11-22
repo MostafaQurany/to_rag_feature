@@ -124,8 +124,9 @@ configurations; they do not prove accuracy on your real documents. Still not mea
 table accuracy on scanned/Arabic PDFs (needs a labelled set), and recall on real policy corpora.
 
 Known limits: only `.xlsx` flows through the staging wizard (PDF/DOCX are indexed via
-`/knowledge/files/{id}/index`), no Dockerfile for the API/worker (they run from the venv), and
-`/readyz` does not probe Ollama (see Settings for model reachability).
+`/knowledge/files/{id}/index`, from the Knowledge page). `/readyz` reports Ollama reachability under
+`optional` but never fails because of it. OCR/table accuracy on a labelled scanned set and recall on
+real corpora are still unmeasured.
 
 ## Sharing a demo through ngrok (one public URL)
 
@@ -161,4 +162,7 @@ docker compose -f docker/docker-compose.yml --profile app up -d --build
 ```
 
 Ollama stays on the host (`OLLAMA_BASE_URL`, default `http://host.docker.internal:11434`). The image
-build has not been run end to end yet in this repository's CI.
+(about 3.4 GB, CPU torch) was built and the API container booted against the compose network with
+`init_db` and `/readyz` all `ok`. The worker container also booted, registered its four tasks and
+answered `celery inspect ping`. A full `docker compose --profile app up` and the image build are not
+run in CI.

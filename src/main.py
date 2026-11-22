@@ -92,6 +92,18 @@ async def _check_redis() -> bool:
         return False
 
 
+async def _check_ollama() -> bool:
+    """Reachability of the local model server. Informational: uploads and review work without it."""
+    try:
+        import httpx
+
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            res = await client.get(f"{settings.ollama_base_url.rstrip('/')}/api/tags")
+            return res.status_code == 200
+    except Exception:
+        return False
+
+
 def _check_storage() -> bool:
     try:
         os.makedirs(settings.storage_local_dir, exist_ok=True)
@@ -110,9 +122,15 @@ async def readiness_check() -> JSONResponse:
         "storage": _check_storage(),
     }
     ready = all(checks.values())
+    # Models are optional for readiness (the API still serves uploads, review and SQL answers),
+    # so an unreachable Ollama is reported but never turns the probe into a 503.
+    optional: dict[str, str] = {}
+    if "ollama" in (settings.llm_provider, settings.embedding_provider):
+        optional["ollama"] = "ok" if await _check_ollama() else "unreachable"
     body = {
         "status": "ready" if ready else "degraded",
         "checks": {k: ("ok" if v else "failed") for k, v in checks.items()},
+        "optional": optional,
         "storage_backend": settings.storage_backend,
         "llm_provider": settings.llm_provider,
     }
