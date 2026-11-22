@@ -13,6 +13,9 @@ class CitedAnswer(BaseModel):
     answer: str
     citations: list[dict[str, str | int]] = Field(default_factory=list)
     is_grounded: bool = True
+    # "structured_sql": computed by an exact query; "retrieval": synthesized from top-k excerpts
+    method: str = "retrieval"
+    note: str | None = None
 
 
 _SOURCE_RE = re.compile(r"source\s*\[?(\d+)", re.IGNORECASE)

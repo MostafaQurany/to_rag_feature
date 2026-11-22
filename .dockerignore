@@ -1,0 +1,9 @@
+.venv
+.git
+frontend/node_modules
+frontend/.next
+frontend/.next-share
+**/__pycache__
+data
+reports
+tests

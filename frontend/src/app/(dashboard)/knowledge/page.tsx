@@ -20,6 +20,8 @@ interface SearchResult {
   answer: string;
   citations: Citation[];
   is_grounded: boolean;
+  method?: 'structured_sql' | 'retrieval';
+  note?: string | null;
   asked_at: string;
 }
 
@@ -102,6 +104,8 @@ export default function KnowledgePage() {
           answer: data.answer,
           citations: data.citations ?? [],
           is_grounded: data.is_grounded,
+          method: data.method,
+          note: data.note,
           asked_at: new Date().toLocaleTimeString(),
         },
         ...prev,
@@ -282,8 +286,21 @@ export default function KnowledgePage() {
                   غير موثق: لا توجد معلومات كافية في المستندات المعتمدة.
                 </div>
               )}
-              {res.answer}
+              <div className="whitespace-pre-line">{res.answer}</div>
             </div>
+
+            {res.note && (
+              <div
+                className={`text-[11px] px-3 py-2 rounded-lg border ${
+                  res.method === 'structured_sql'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-amber-50 border-amber-200 text-amber-900'
+                }`}
+              >
+                {res.method === 'structured_sql' && <b className="mr-1">SQL</b>}
+                {res.note}
+              </div>
+            )}
 
             {res.is_grounded && res.citations.length > 0 && (
               <div className="flex items-center gap-2 pt-2 border-t border-gray-50 text-xs">
@@ -295,6 +312,11 @@ export default function KnowledgePage() {
                       className="inline-flex items-center gap-1.5 px-3 py-1 bg-blue-50 text-blue-700 border border-blue-200 rounded-full font-mono text-[11px]"
                     >
                       <span>📄 {c.file_name}</span>
+                      {c.sheet !== undefined && c.row !== undefined && (
+                        <span className="bg-blue-600 text-white text-[9px] px-1.5 rounded-full">
+                          {c.sheet} · row {c.row}
+                        </span>
+                      )}
                       {c.page_no !== undefined && (
                         <span className="bg-blue-600 text-white text-[9px] px-1.5 rounded-full">
                           صفحة {c.page_no}

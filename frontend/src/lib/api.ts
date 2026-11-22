@@ -69,6 +69,8 @@ export async function apiFetch<T>(
 export interface Citation {
   file_name: string;
   page_no?: number;
+  sheet?: string;
+  row?: number;
 }
 
 export interface CitedAnswer {
@@ -76,6 +78,8 @@ export interface CitedAnswer {
   answer: string;
   citations: Citation[];
   is_grounded: boolean;
+  method?: 'structured_sql' | 'retrieval';
+  note?: string | null;
 }
 
 export function queryKnowledge(query: string, topK = 5): Promise<CitedAnswer> {

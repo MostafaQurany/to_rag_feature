@@ -16,6 +16,7 @@ from src.knowledge.chunker import chunker
 from src.knowledge.embeddings import EmbeddingDimensionError
 from src.knowledge.hybrid_retriever import retriever
 from src.knowledge.indexing import insert_chunks
+from src.knowledge.structured_query import is_arabic, try_structured_answer
 from src.knowledge.synthesis import CitedAnswer, synthesizer
 from src.parsers import get_parser_for_file
 from src.storage.file_store import file_store
@@ -102,7 +103,17 @@ async def query_knowledge_base(
     current_user: TokenData = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> Any:
-    """Hybrid (vector + keyword) search over published chunks, answered with citations."""
+    """Exact SQL for counts/sums/extremes/filters; otherwise hybrid search answered with citations."""
+    exact = await try_structured_answer(db, current_user.tenant_id, req.query)
+    if exact is not None:
+        return CitedAnswer(
+            query=req.query,
+            answer=exact.answer,
+            citations=exact.citations,
+            is_grounded=True,
+            method="structured_sql",
+            note=exact.note,
+        )
     try:
         chunks = await retriever.search(
             query=req.query,
@@ -116,7 +127,15 @@ async def query_knowledge_base(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"Search backend unavailable: {exc}",
         ) from exc
-    return await synthesizer.answer_question(query=req.query, context_chunks=chunks)
+    answer = await synthesizer.answer_question(query=req.query, context_chunks=chunks)
+    if answer.is_grounded and any("sheet" in c.provenance for c in chunks):
+        n = len(chunks)
+        answer.note = (
+            f"هذه الإجابة مبنية على أفضل {n} مقاطع فقط من الجدول وقد لا تشمل كل السجلات."
+            if is_arabic(req.query)
+            else f"Based on the top {n} matching rows only; it may not cover every record."
+        )
+    return answer
 
 
 @router.post("/index-text", response_model=IndexResponse, status_code=status.HTTP_201_CREATED)

@@ -42,6 +42,64 @@ services:
     volumes:
       - s3_data:/data
 
+  # --- Application (opt in with: docker compose --profile app up -d --build) ---
+  # Requires JWT_SECRET_KEY in the environment and Ollama reachable at OLLAMA_BASE_URL.
+  api:
+    profiles: ["app"]
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: to_rag_api
+    restart: unless-stopped
+    environment: &app_env
+      APP_ENV: production
+      DATABASE_URL: postgresql+asyncpg://app_user:${APP_USER_PASSWORD:-app_secure_password}@postgres:5432/rag_platform_db
+      MIGRATION_DATABASE_URL: postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:-postgrespassword}@postgres:5432/rag_platform_db
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set JWT_SECRET_KEY to a long random string}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      REDIS_URL: redis://redis:6379/0
+      TASK_EXECUTOR: celery
+      STORAGE_BACKEND: minio
+      MINIO_ENDPOINT: s3:8333
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadminpassword}
+      LLM_PROVIDER: ollama
+      LLM_MODEL: ${LLM_MODEL:-qwen3.5:4b-q4_K_M}
+      EMBEDDING_PROVIDER: ollama
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-qwen3-embedding:0.6b}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command: ["sh", "-c", "python -m src.storage.init_db && uvicorn src.main:app --host 0.0.0.0 --port 8000"]
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      s3: {condition: service_started}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/healthz')"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+
+  worker:
+    profiles: ["app"]
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: to_rag_worker
+    restart: unless-stopped
+    environment:
+      <<: *app_env
+      DB_NULL_POOL: "1"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command: ["celery", "-A", "src.workers.celery_app", "worker", "--loglevel=info", "-Q", "onboarding"]
+    depends_on:
+      api: {condition: service_healthy}
+
 volumes:
   postgres_data:
   s3_data:

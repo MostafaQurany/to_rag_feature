@@ -12,8 +12,10 @@ Row-Level Security is enforced.
 import asyncio
 
 from sqlalchemy import text
+from sqlalchemy.engine import make_url
 
 import src.storage.models  # noqa: F401
+from src.core.config import settings
 from src.core.database import Base, admin_engine
 
 CURRENT_TENANT = "NULLIF(current_setting('app.current_tenant_id', true), '')::UUID"
@@ -73,17 +75,18 @@ async def init_database() -> None:
             "WHERE external_key IS NOT NULL;"
         ))
 
-        # 3. Non-superuser application role
-        await conn.execute(text("""
-            DO $$
-            BEGIN
-                IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'app_user') THEN
-                    CREATE ROLE app_user WITH LOGIN PASSWORD 'app_secure_password'
-                        NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
-                END IF;
-            END
-            $$;
-        """))
+        # 3. Non-superuser application role. Its password comes from DATABASE_URL so the role and the
+        # runtime connection cannot drift apart (and production can use a real secret).
+        app_url = make_url(settings.database_url)
+        password = (app_url.password or "app_secure_password").replace("'", "''")
+        exists = (
+            await conn.execute(text("SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'app_user'"))
+        ).scalar_one_or_none()
+        verb = "ALTER" if exists else "CREATE"
+        await conn.execute(text(
+            f"{verb} ROLE app_user WITH LOGIN PASSWORD '{password}' "
+            "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;"
+        ))
         await conn.execute(text(f'GRANT CONNECT ON DATABASE "{db_name}" TO app_user;'))
         await conn.execute(text("GRANT USAGE ON SCHEMA public TO app_user;"))
         await conn.execute(text(
