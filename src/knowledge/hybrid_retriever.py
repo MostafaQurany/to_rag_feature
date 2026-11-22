@@ -1,26 +1,51 @@
-"""Hybrid Search & pgvector Cosine Retrieval Engine."""
+"""Hybrid retrieval: pgvector cosine search + Postgres full-text search, fused with RRF.
 
+Only chunks produced by the *active* embedding model/dimension are searched, so vectors from
+different models are never compared with each other.
+"""
+
+import re
 import uuid
 from typing import Any
-from pydantic import BaseModel, Field
-from sqlalchemy import select, text
+
+from pydantic import BaseModel
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.knowledge.embeddings import BaseEmbeddingProvider, get_embedding_provider
-from src.storage.models import DocumentChunk
+from src.core.config import settings
+from src.knowledge.embeddings import BaseEmbeddingProvider, get_embedding_provider, tokenize
+
+RRF_K = 60
 
 
 class RetrievedChunk(BaseModel):
     chunk_id: str
     content: str
-    similarity_score: float
+    similarity_score: float  # vector cosine similarity (0 when only a keyword hit)
     file_id: str
     provenance: dict[str, Any]  # {file_name, page_no, section_title}
+    fused_score: float = 0.0
+    keyword_hit: bool = False
+
+
+def build_tsquery(query: str) -> str:
+    """OR-query over word tokens (original and article-stripped form). '' when no tokens."""
+    terms: set[str] = set()
+    for raw in re.findall(r"\w+", query.lower(), flags=re.UNICODE):
+        terms.add(raw)
+    terms.update(tokenize(query))
+    safe = sorted(t for t in terms if len(t) > 2 and re.fullmatch(r"\w+", t, flags=re.UNICODE))
+    return " | ".join(safe)
 
 
 class HybridRetriever:
     def __init__(self, embedding_provider: BaseEmbeddingProvider | None = None):
-        self.embedder = embedding_provider or get_embedding_provider()
+        self._embedder = embedding_provider
+
+    @property
+    def embedder(self) -> BaseEmbeddingProvider:
+        # Resolved lazily so configuration errors surface per request, not at import time
+        return self._embedder or get_embedding_provider()
 
     async def search(
         self,
@@ -30,58 +55,95 @@ class HybridRetriever:
         top_k: int = 5,
         only_published: bool = True,
     ) -> list[RetrievedChunk]:
-        """Search published document chunks using pgvector cosine distance filtered by tenant."""
+        """Search chunks of the active embedding model for one tenant."""
         tenant_uuid = uuid.UUID(tenant_id)
+        top_k = max(1, min(top_k, settings.retrieval_max_top_k))
+        candidates = max(top_k * 4, 20)
 
-        # 1. Compute query vector
-        query_vectors = await self.embedder.embed_texts([query])
-        if not query_vectors or not query_vectors[0]:
-            return []
-        query_vec = query_vectors[0]
+        embedder = self.embedder
+        query_vectors = await embedder.embed_checked([query])
+        vec_literal = "[" + ",".join(repr(float(x)) for x in query_vectors[0]) + "]"
 
-        # 2. Convert vector to string representation for SQL
-        vec_literal = "[" + ",".join(str(f) for f in query_vec) + "]"
+        base_params: dict[str, Any] = {
+            "tenant_id": tenant_uuid,
+            "only_published": only_published,
+            "model": embedder.model_name,
+            "dim": embedder.dimension,
+            "limit": candidates,
+        }
 
-        # 3. Execute pgvector cosine similarity search (<=> operator)
-        stmt = text("""
-            SELECT 
-                id, 
-                content, 
-                file_id, 
-                provenance,
-                1 - (embedding <=> CAST(:query_vec AS vector)) AS similarity
-            FROM document_chunks
-            WHERE tenant_id = :tenant_id
-              AND (:only_published = FALSE OR is_published = TRUE)
-              AND embedding IS NOT NULL
-            ORDER BY embedding <=> CAST(:query_vec AS vector)
-            LIMIT :top_k;
-        """)
-
-        res = await db.execute(
-            stmt,
-            {
-                "query_vec": vec_literal,
-                "tenant_id": tenant_uuid,
-                "only_published": only_published,
-                "top_k": top_k,
-            },
-        )
-        rows = res.fetchall()
-
-        results: list[RetrievedChunk] = []
-        for r in rows:
-            results.append(
-                RetrievedChunk(
-                    chunk_id=str(r[0]),
-                    content=r[1],
-                    file_id=str(r[2]),
-                    provenance=r[3] or {},
-                    similarity_score=round(float(r[4]), 4),
-                )
+        vector_rows = (
+            await db.execute(
+                text("""
+                    SELECT id, content, file_id, provenance,
+                           1 - (embedding <=> CAST(:query_vec AS vector)) AS similarity
+                    FROM document_chunks
+                    WHERE tenant_id = :tenant_id
+                      AND (:only_published = FALSE OR is_published = TRUE)
+                      AND embedding IS NOT NULL
+                      AND embedding_model = :model
+                      AND embedding_dimension = :dim
+                    ORDER BY embedding <=> CAST(:query_vec AS vector)
+                    LIMIT :limit
+                """),
+                {**base_params, "query_vec": vec_literal},
             )
+        ).fetchall()
 
-        return results
+        keyword_rows: list[Any] = []
+        tsquery = build_tsquery(query)
+        if tsquery:
+            keyword_rows = (
+                await db.execute(
+                    text("""
+                        SELECT id, content, file_id, provenance,
+                               ts_rank(to_tsvector('simple', content),
+                                       to_tsquery('simple', :tsquery)) AS rank
+                        FROM document_chunks
+                        WHERE tenant_id = :tenant_id
+                          AND (:only_published = FALSE OR is_published = TRUE)
+                          AND embedding_model = :model
+                          AND embedding_dimension = :dim
+                          AND to_tsvector('simple', content) @@ to_tsquery('simple', :tsquery)
+                        ORDER BY rank DESC
+                        LIMIT :limit
+                    """),
+                    {**base_params, "tsquery": tsquery},
+                )
+            ).fetchall()
+
+        merged: dict[str, RetrievedChunk] = {}
+        for rank, row in enumerate(vector_rows, start=1):
+            similarity = float(row[4])
+            if similarity < settings.retrieval_min_similarity:
+                continue
+            chunk = RetrievedChunk(
+                chunk_id=str(row[0]),
+                content=row[1],
+                file_id=str(row[2]),
+                provenance=row[3] or {},
+                similarity_score=round(similarity, 4),
+            )
+            chunk.fused_score += 1.0 / (RRF_K + rank)
+            merged[chunk.chunk_id] = chunk
+
+        for rank, row in enumerate(keyword_rows, start=1):
+            chunk_id = str(row[0])
+            chunk = merged.get(chunk_id)
+            if chunk is None:
+                chunk = RetrievedChunk(
+                    chunk_id=chunk_id,
+                    content=row[1],
+                    file_id=str(row[2]),
+                    provenance=row[3] or {},
+                    similarity_score=0.0,
+                )
+                merged[chunk_id] = chunk
+            chunk.keyword_hit = True
+            chunk.fused_score += 1.0 / (RRF_K + rank)
+
+        ranked = sorted(merged.values(), key=lambda c: c.fused_score, reverse=True)
+        return ranked[:top_k]
 
 
 retriever = HybridRetriever()

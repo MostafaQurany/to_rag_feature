@@ -56,6 +56,9 @@ class Settings(BaseSettings):
     embedding_provider: str = Field(default="mock", alias="EMBEDDING_PROVIDER")
     embedding_model: str = Field(default="mock-embedding-1024", alias="EMBEDDING_MODEL")
     embedding_dimension: int = Field(default=1024, alias="EMBEDDING_DIMENSION")
+    # Chunks below this cosine similarity (and without a keyword hit) are not returned
+    retrieval_min_similarity: float = Field(default=0.15, alias="RETRIEVAL_MIN_SIMILARITY")
+    retrieval_max_top_k: int = Field(default=20, alias="RETRIEVAL_MAX_TOP_K")
 
     # Cost tracking
     enable_cost_tracking: bool = Field(default=True, alias="ENABLE_COST_TRACKING")

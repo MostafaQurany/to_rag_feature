@@ -1,32 +1,60 @@
 """AI Knowledge Search and pgvector Retrieval Router."""
 
+import os
 import uuid
 from typing import Any
+
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
-from sqlalchemy import select, update
+from pydantic import BaseModel, Field
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.v1.utils import parse_uuid
+from src.core.config import settings
 from src.core.database import get_db_session
-from src.core.security import TokenData, get_current_user
+from src.core.security import TokenData, get_current_user, require_roles
 from src.knowledge.chunker import chunker
-from src.knowledge.embeddings import get_embedding_provider
+from src.knowledge.embeddings import EmbeddingDimensionError
 from src.knowledge.hybrid_retriever import retriever
+from src.knowledge.indexing import insert_chunks
 from src.knowledge.synthesis import CitedAnswer, synthesizer
+from src.parsers import get_parser_for_file
 from src.storage.models import DocumentChunk, DocumentFile
 
 router = APIRouter(prefix="/knowledge", tags=["AI Knowledge Search & pgvector RAG"])
 
+REVIEW_ROLES = ("ADMIN", "REVIEWER")
+
 
 class KnowledgeQueryRequest(BaseModel):
-    query: str
-    top_k: int = 5
+    query: str = Field(min_length=1, max_length=2000)
+    top_k: int = Field(default=5, ge=1, le=settings.retrieval_max_top_k)
 
 
-class IndexDocumentRequest(BaseModel):
+class IndexTextRequest(BaseModel):
     file_id: str
-    auto_publish: bool = True
+    text_content: str = Field(min_length=1, max_length=20000)
+    section_title: str = "Clause"
+    page_number: int | None = Field(default=None, ge=1)
+
+
+class IndexResponse(BaseModel):
+    status: str
+    chunks: int
+    published: bool
+
+
+async def _get_file(db: AsyncSession, current_user: TokenData, file_id: str) -> DocumentFile:
+    res = await db.execute(
+        select(DocumentFile).where(
+            DocumentFile.id == parse_uuid(file_id, "file_id"),
+            DocumentFile.tenant_id == uuid.UUID(current_user.tenant_id),
+        )
+    )
+    file_row = res.scalar_one_or_none()
+    if not file_row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
+    return file_row
 
 
 @router.post("/query", response_model=CitedAnswer)
@@ -35,50 +63,140 @@ async def query_knowledge_base(
     current_user: TokenData = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> Any:
-    """Execute hybrid search on pgvector and synthesize answer with source citations."""
-    chunks = await retriever.search(
-        query=req.query,
-        tenant_id=current_user.tenant_id,
-        db=db,
-        top_k=req.top_k,
-        only_published=True,
-    )
-    answer = await synthesizer.answer_question(query=req.query, context_chunks=chunks)
-    return answer
+    """Hybrid (vector + keyword) search over published chunks, answered with citations."""
+    try:
+        chunks = await retriever.search(
+            query=req.query,
+            tenant_id=current_user.tenant_id,
+            db=db,
+            top_k=req.top_k,
+            only_published=True,
+        )
+    except (EmbeddingDimensionError, ValueError, RuntimeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Search backend unavailable: {exc}",
+        ) from exc
+    return await synthesizer.answer_question(query=req.query, context_chunks=chunks)
 
 
-@router.post("/index-text", status_code=status.HTTP_201_CREATED)
+@router.post("/index-text", response_model=IndexResponse, status_code=status.HTTP_201_CREATED)
 async def index_raw_text(
-    file_id: str,
-    text_content: str,
-    section_title: str = "Policy Clause",
-    page_number: int = 1,
-    current_user: TokenData = Depends(get_current_user),
+    req: IndexTextRequest,
+    current_user: TokenData = Depends(require_roles(*REVIEW_ROLES)),
     db: AsyncSession = Depends(get_db_session),
 ) -> Any:
-    """Directly index text snippet into pgvector for testing and immediate availability."""
-    tenant_uuid = uuid.UUID(current_user.tenant_id)
-    file_uuid = parse_uuid(file_id, "file_id")
-    embedder = get_embedding_provider()
+    """Index a text snippet for an existing file. Unpublished until explicitly published."""
+    file_row = await _get_file(db, current_user, req.file_id)
+    try:
+        count = await insert_chunks(
+            db,
+            uuid.UUID(current_user.tenant_id),
+            file_row.id,
+            [
+                (
+                    req.text_content,
+                    {
+                        "file_id": str(file_row.id),
+                        "file_name": file_row.file_name,
+                        "page_no": req.page_number,
+                        "section_title": req.section_title,
+                    },
+                )
+            ],
+            publish=False,
+        )
+    except (EmbeddingDimensionError, ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    return IndexResponse(status="indexed", chunks=count, published=False)
 
-    vectors = await embedder.embed_texts([text_content])
-    vec = vectors[0]
 
-    chunk = DocumentChunk(
-        tenant_id=tenant_uuid,
-        file_id=file_uuid,
-        chunk_index=1,
-        content=text_content,
-        token_count=len(text_content.split()),
-        provenance={"file_name": "policy.pdf", "page_no": page_number, "section_title": section_title},
-        embedding_provider="local",
-        embedding_model=embedder.model_name,
-        embedding_dimension=embedder.dimension,
-        embedding=vec,
-        is_published=True,
+@router.post("/files/{file_id}/index", response_model=IndexResponse, status_code=status.HTTP_201_CREATED)
+async def index_document_file(
+    file_id: str,
+    current_user: TokenData = Depends(require_roles(*REVIEW_ROLES)),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Parse an uploaded PDF/DOCX (Docling), chunk it with real page numbers, embed it."""
+    file_row = await _get_file(db, current_user, file_id)
+    if file_row.detected_type == "SPREADSHEET":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Spreadsheets are imported through the import wizard, not indexed as text.",
+        )
+    already = (
+        await db.execute(select(DocumentChunk.id).where(DocumentChunk.file_id == file_row.id).limit(1))
+    ).first()
+    if already:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="File is already indexed; delete it first."
+        )
+
+    try:
+        parser = get_parser_for_file(file_row.file_name)
+        parsed = await parser.parse(file_row.storage_path, str(file_row.id), file_row.file_name)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Could not parse document: {type(exc).__name__}",
+        ) from exc
+
+    text_chunks = chunker.chunk_document(parsed)
+    if not text_chunks:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="No text found in document."
+        )
+    try:
+        count = await insert_chunks(
+            db,
+            uuid.UUID(current_user.tenant_id),
+            file_row.id,
+            [(c.content, c.provenance) for c in text_chunks],
+            publish=False,
+        )
+    except (EmbeddingDimensionError, ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    return IndexResponse(status="indexed", chunks=count, published=False)
+
+
+@router.post("/files/{file_id}/publish", response_model=IndexResponse)
+async def publish_file_chunks(
+    file_id: str,
+    current_user: TokenData = Depends(require_roles(*REVIEW_ROLES)),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Publication gate: make a file's chunks visible to search."""
+    file_row = await _get_file(db, current_user, file_id)
+    res = await db.execute(
+        update(DocumentChunk)
+        .where(
+            DocumentChunk.file_id == file_row.id,
+            DocumentChunk.tenant_id == uuid.UUID(current_user.tenant_id),
+        )
+        .values(is_published=True)
     )
-    db.add(chunk)
-    await db.commit()
-    await db.refresh(chunk)
+    return IndexResponse(status="published", chunks=int(res.rowcount or 0), published=True)  # type: ignore[attr-defined]
 
-    return {"status": "indexed", "chunk_id": str(chunk.id), "dimension": len(vec)}
+
+@router.delete("/files/{file_id}", status_code=status.HTTP_200_OK)
+async def delete_file_and_chunks(
+    file_id: str,
+    current_user: TokenData = Depends(require_roles("ADMIN")),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Hard-delete a file's chunks, its database record and the stored binary."""
+    file_row = await _get_file(db, current_user, file_id)
+    chunks = await db.execute(
+        delete(DocumentChunk).where(
+            DocumentChunk.file_id == file_row.id,
+            DocumentChunk.tenant_id == uuid.UUID(current_user.tenant_id),
+        )
+    )
+    storage_path = file_row.storage_path
+    await db.delete(file_row)
+    await db.commit()
+    try:
+        os.remove(storage_path)
+    except FileNotFoundError:
+        pass
+    return {"status": "deleted", "chunks_removed": int(chunks.rowcount or 0)}  # type: ignore[attr-defined]

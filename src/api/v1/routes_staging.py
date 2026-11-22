@@ -2,13 +2,14 @@
 
 import uuid
 from typing import Any
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.v1.utils import parse_uuid as _parse_uuid
 from src.core.database import get_db_session
+from src.knowledge.indexing import index_committed_job
 from src.core.security import TokenData, get_current_user, require_roles
 from src.storage.models import StagingRecord
 from src.storage.versioning import DeletionsNotConfirmedError, DuplicateKeyError
@@ -48,6 +49,7 @@ class ApprovalResponse(BaseModel):
     retired: int = 0
     warning_records: int = 0
     already_committed: bool = False
+    indexing_scheduled: bool = False
     message: str
 
 
@@ -124,6 +126,7 @@ async def correct_staging_cell(
 @router.post("/{job_id}/approve", response_model=ApprovalResponse)
 async def approve_import_job(
     job_id: str,
+    background_tasks: BackgroundTasks,
     confirm_deletions: bool = False,
     current_user: TokenData = Depends(require_roles("ADMIN", "REVIEWER")),
     db: AsyncSession = Depends(get_db_session),
@@ -143,6 +146,11 @@ async def approve_import_job(
     except (JobStateError, DuplicateKeyError, DeletionsNotConfirmedError) as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
 
+    schedule_indexing = not result.already_committed and result.committed > 0
+    if schedule_indexing:
+        # Only approved data is embedded and published for search
+        background_tasks.add_task(index_committed_job, current_user.tenant_id, job_id)
+
     if result.already_committed:
         message = f"Job was already committed ({result.committed} entities). Nothing changed."
     else:
@@ -160,5 +168,6 @@ async def approve_import_job(
         retired=result.retired,
         warning_records=result.warning_records,
         already_committed=result.already_committed,
+        indexing_scheduled=schedule_indexing,
         message=message,
     )
