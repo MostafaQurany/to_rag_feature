@@ -173,6 +173,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
 
   const criticalCount = records.filter((r) => r.validation_status === 'CRITICAL_ERROR').length;
   const warningCount = records.filter((r) => r.validation_status === 'WARNING').length;
+  const excludedCount = records.filter((r) => r.validation_status === 'EXCLUDED').length;
 
   /* ---------------- step actions ---------------- */
 
@@ -391,7 +392,8 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
           {step === 5 && <Step5Validate records={records} onCellEdit={onCellEdit} onExclude={onExclude} quality={job?.quality ?? null} />}
           {step === 6 && (
             <Step6Preview
-              total={records.length}
+              total={records.length - excludedCount}
+              excluded={excludedCount}
               valid={records.filter((r) => r.validation_status === 'VALID').length}
               warning={warningCount}
               critical={criticalCount}
@@ -402,7 +404,8 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
             <Step7Approve
               hasAgreed={hasAgreed}
               setHasAgreed={setHasAgreed}
-              recordCount={records.length}
+              recordCount={records.length - excludedCount}
+              excludedCount={excludedCount}
               warningCount={warningCount}
               importMode={job?.import_mode ?? importMode}
               needsDeletionConfirm={needsDeletionConfirm}

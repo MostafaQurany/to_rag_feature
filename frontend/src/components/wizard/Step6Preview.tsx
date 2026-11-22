@@ -4,12 +4,14 @@ import React from 'react';
 
 export default function Step6Preview({
   total,
+  excluded,
   valid,
   warning,
   critical,
   importMode,
 }: {
   total: number;
+  excluded: number;
   valid: number;
   warning: number;
   critical: number;
@@ -25,13 +27,18 @@ export default function Step6Preview({
   return (
     <div className="space-y-5 max-w-2xl">
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-        {card('Staged rows', total, 'bg-white border-gray-200 text-gray-800')}
+        {card('To be committed', total, 'bg-white border-gray-200 text-gray-800')}
         {card('Valid', valid, 'bg-emerald-50 border-emerald-200 text-emerald-800')}
         {card('Warnings', warning, 'bg-amber-50 border-amber-200 text-amber-900')}
         {card('Blocking', critical, 'bg-red-50 border-red-200 text-red-800')}
       </div>
 
       <div className="p-4 bg-white border border-gray-200 rounded-xl text-xs text-gray-600 space-y-1">
+        {excluded > 0 && (
+          <div className="text-gray-800">
+            <b>{excluded}</b> excluded rows are left out and will not be committed.
+          </div>
+        )}
         <div>
           <b>Strategy:</b> {importMode === 'DELTA' ? 'Incremental update' : 'Full snapshot'}
         </div>

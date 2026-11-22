@@ -6,6 +6,7 @@ export default function Step7Approve({
   hasAgreed,
   setHasAgreed,
   recordCount,
+  excludedCount,
   warningCount,
   importMode,
   needsDeletionConfirm,
@@ -15,6 +16,7 @@ export default function Step7Approve({
   hasAgreed: boolean;
   setHasAgreed: (v: boolean) => void;
   recordCount: number;
+  excludedCount: number;
   warningCount: number;
   importMode: 'DELTA' | 'FULL_SNAPSHOT';
   needsDeletionConfirm: boolean;
@@ -24,7 +26,7 @@ export default function Step7Approve({
   return (
     <div className="space-y-4 max-w-2xl">
       <div className="p-4 bg-white border border-gray-200 rounded-xl text-sm text-gray-700">
-        You are about to commit <b>{recordCount}</b> staged records to production
+        You are about to commit <b>{recordCount}</b> records to production{excludedCount > 0 && <> ({excludedCount} excluded rows are left out)</>}
         {warningCount > 0 && (
           <>
             , including <b>{warningCount}</b> with warnings you have reviewed
