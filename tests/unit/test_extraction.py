@@ -121,3 +121,41 @@ def test_docling_provenance_reads_prov_list():
     assert _provenance(item) == (5, {"l": 1.0, "t": 2.0, "r": 3.0, "b": 4.0})
     assert _provenance(SimpleNamespace(prov=[])) == (None, None)
     assert _provenance(SimpleNamespace()) == (None, None)
+
+
+def test_build_sections_never_mixes_pages():
+    from src.parsers.docling_parser import build_sections
+
+    box = {"l": 1.0, "t": 2.0, "r": 3.0, "b": 4.0}
+    sections = build_sections(
+        [
+            ("title", "Policy", 1, box),
+            ("text", "intro text", 1, box),
+            ("section_header", "Early Settlement", 2, box),
+            ("text", "fee is 2 percent", 2, box),
+            ("text", "interest is 14.5 percent", 3, box),  # no heading on page 3
+            ("text", "limit is 500000", 3, box),
+            ("text", "", 3, box),
+        ]
+    )
+    assert [(s.title, s.page_number) for s in sections] == [
+        ("Policy", 1),
+        ("Early Settlement", 2),
+        ("Early Settlement", 3),
+    ]
+    assert "14.5" not in sections[1].content
+    assert "14.5" in sections[2].content and "500000" in sections[2].content
+
+
+def test_citations_are_limited_to_sources_the_answer_uses():
+    from src.knowledge.synthesis import select_cited
+
+    cites = [
+        {"file_name": "a.pdf", "page_no": 3},
+        {"file_name": "a.pdf", "page_no": 1},
+        {"file_name": "a.pdf", "page_no": 2},
+    ]
+    assert select_cited("rate is 14.5 [Source 1: Page 3]", cites) == [cites[0]]
+    assert select_cited("see [a.pdf: Page 2]", cites) == [cites[2]]
+    assert select_cited("no citation given", cites) == [cites[0]]  # best-ranked only
+    assert select_cited("x", []) == []

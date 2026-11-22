@@ -5,9 +5,8 @@ import math
 import re
 from abc import ABC, abstractmethod
 
-import httpx
-
 from src.core.config import settings
+from src.core.ollama_client import ollama_post, unload_model
 
 _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 
@@ -110,16 +109,13 @@ class OllamaEmbeddingProvider(BaseEmbeddingProvider):
         return self._model
 
     async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        # Sequential lifecycle: free the LLM before the embedding model is loaded
+        if settings.llm_provider == "ollama":
+            await unload_model(settings.llm_model)
         vectors: list[list[float]] = []
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            for text in texts:
-                resp = await client.post(
-                    f"{self.base_url}/api/embeddings",
-                    json={"model": self._model, "prompt": text},
-                )
-                if resp.status_code != 200:
-                    raise RuntimeError(f"Ollama embedding error {resp.status_code}: {resp.text}")
-                vectors.append(resp.json().get("embedding", []))
+        for text in texts:
+            data = await ollama_post("/api/embeddings", {"model": self._model, "prompt": text})
+            vectors.append(data.get("embedding", []))
         return vectors
 
 

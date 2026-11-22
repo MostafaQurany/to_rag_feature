@@ -54,6 +54,12 @@ class Settings(BaseSettings):
     llm_model: str = Field(default="qwen2.5:3b", alias="LLM_MODEL")
     ollama_base_url: str = Field(default="http://127.0.0.1:11434", alias="OLLAMA_BASE_URL")
     openai_api_key: str | None = Field(default=None, alias="OPENAI_API_KEY")
+    ollama_think: bool = Field(default=False, alias="OLLAMA_THINK")  # reasoning models: off = faster, deterministic
+    ollama_num_ctx: int = Field(default=4096, alias="OLLAMA_NUM_CTX")
+    ollama_read_timeout_s: float = Field(default=60.0, alias="OLLAMA_READ_TIMEOUT_S")
+    ollama_max_attempts: int = Field(default=3, alias="OLLAMA_MAX_ATTEMPTS")
+    # Keep only one Ollama model resident at a time (needed for a 6 GB GPU)
+    ollama_sequential_models: bool = Field(default=True, alias="OLLAMA_SEQUENTIAL_MODELS")
 
     embedding_provider: str = Field(default="mock", alias="EMBEDDING_PROVIDER")
     embedding_model: str = Field(default="mock-embedding-1024", alias="EMBEDDING_MODEL")

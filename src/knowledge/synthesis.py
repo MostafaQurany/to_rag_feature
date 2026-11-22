@@ -1,5 +1,7 @@
 """Grounded Answer Synthesis with Strict Provenance Citations."""
 
+import re
+
 from pydantic import BaseModel, Field
 
 from src.core.llm_provider import BaseLLMProvider, get_llm_provider
@@ -11,6 +13,32 @@ class CitedAnswer(BaseModel):
     answer: str
     citations: list[dict[str, str | int]] = Field(default_factory=list)
     is_grounded: bool = True
+
+
+_SOURCE_RE = re.compile(r"source\s*\[?(\d+)", re.IGNORECASE)
+_PAGE_RE = re.compile(r"page\s*(\d+)", re.IGNORECASE)
+
+
+def select_cited(
+    answer: str, citations: list[dict[str, str | int]]
+) -> list[dict[str, str | int]]:
+    """Keep only the sources the answer references (by 'Source N' or 'Page N').
+
+    If the answer names no resolvable source, fall back to the single best-ranked source rather
+    than presenting every retrieved chunk as evidence.
+    """
+    if not citations:
+        return []
+    source_numbers = {int(n) for n in _SOURCE_RE.findall(answer)}
+    pages = {int(n) for n in _PAGE_RE.findall(answer)}
+    selected: list[dict[str, str | int]] = []
+    for index, citation in enumerate(citations, start=1):
+        page = citation.get("page_no")
+        by_source = index in source_numbers
+        by_page = isinstance(page, int) and page in pages and not source_numbers
+        if by_source or by_page:
+            selected.append(citation)
+    return selected or citations[:1]
 
 
 class AnswerSynthesizer:
@@ -61,11 +89,12 @@ User Query:
 
         resp = await self.llm.generate(prompt=prompt, system_prompt=system_prompt, temperature=0.0)
 
+        grounded = "do not contain sufficient information" not in resp.content.lower()
         return CitedAnswer(
             query=query,
             answer=resp.content,
-            citations=citations,
-            is_grounded="do not contain sufficient information" not in resp.content.lower(),
+            citations=select_cited(resp.content, citations) if grounded else [],
+            is_grounded=grounded,
         )
 
 

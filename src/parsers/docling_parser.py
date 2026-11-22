@@ -1,6 +1,7 @@
 """Docling 2.x Document Layout and Table Extraction Engine."""
 
 import asyncio
+from collections.abc import Iterable
 from typing import Any
 
 from docling.datamodel.base_models import InputFormat
@@ -24,6 +25,55 @@ def _provenance(item: Any) -> tuple[int | None, dict[str, float] | None]:
         except (AttributeError, TypeError, ValueError):
             box = None
     return (int(page) if page is not None else None), box
+
+
+HEADING_LABELS = {"title", "heading", "section_header"}
+
+
+def build_sections(
+    items: Iterable[tuple[str, str, int | None, dict[str, float] | None]],
+) -> list[ParsedSection]:
+    """Group (label, text, page, bbox) items into sections without mixing pages.
+
+    A heading starts a section. Body text joins the current section only while it stays on the
+    same page; when the page changes a continuation section (same title) is started so every
+    chunk keeps the page its text really came from.
+    """
+    sections: list[ParsedSection] = []
+    for label, text, page_no, bbox in items:
+        if not text:
+            continue
+        if label in HEADING_LABELS:
+            sections.append(
+                ParsedSection(
+                    title=text,
+                    level=1 if label == "title" else 2,
+                    page_number=page_no,
+                    content="",
+                    bounding_box=bbox,
+                )
+            )
+            continue
+        current = sections[-1] if sections else None
+        if current is None:
+            sections.append(
+                ParsedSection(
+                    title="Introduction", level=1, page_number=page_no, content=text, bounding_box=bbox
+                )
+            )
+        elif page_no is not None and current.page_number is not None and page_no != current.page_number:
+            sections.append(
+                ParsedSection(
+                    title=current.title,
+                    level=current.level,
+                    page_number=page_no,
+                    content=text,
+                    bounding_box=bbox,
+                )
+            )
+        else:
+            current.content += "\n" + text
+    return sections
 
 
 class DoclingParser(BaseDocumentParser):
@@ -53,7 +103,6 @@ class DoclingParser(BaseDocumentParser):
         conv_res = await loop.run_in_executor(None, converter.convert, file_path)
         doc = conv_res.document
 
-        sections: list[ParsedSection] = []
         tables: list[ParsedTable] = []
 
         # 1. Extract markdown text representation
@@ -76,38 +125,15 @@ class DoclingParser(BaseDocumentParser):
                 )
             )
 
-        # 3. Extract text sections with hierarchy
-        for item, _level in doc.iterate_items():
-            text_content = getattr(item, "text", "").strip()
-            if not text_content:
-                continue
-
-            page_no, bbox = _provenance(item)
-            label = getattr(item, "label", "paragraph")
-
-            if label in ["title", "heading", "section_header"]:
-                sections.append(
-                    ParsedSection(
-                        title=text_content,
-                        level=1 if label == "title" else 2,
-                        page_number=page_no,
-                        content="",
-                        bounding_box=bbox,
-                    )
-                )
-            else:
-                if sections:
-                    sections[-1].content += f"\n{text_content}"
-                else:
-                    sections.append(
-                        ParsedSection(
-                            title="Introduction",
-                            level=1,
-                            page_number=page_no,
-                            content=text_content,
-                            bounding_box=bbox,
-                        )
-                    )
+        # 3. Extract text sections with hierarchy (page-accurate)
+        sections = build_sections(
+            (
+                str(getattr(item, "label", "paragraph")),
+                str(getattr(item, "text", "")).strip(),
+                *_provenance(item),
+            )
+            for item, _level in doc.iterate_items()
+        )
 
         ext = file_name.split(".")[-1].lower()
         mime_type = "application/pdf" if ext == "pdf" else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"

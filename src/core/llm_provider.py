@@ -3,10 +3,10 @@
 from abc import ABC, abstractmethod
 from typing import Any
 
-import httpx
 from pydantic import BaseModel
 
 from src.core.config import settings
+from src.core.ollama_client import ollama_post, unload_model
 
 
 class LLMResponse(BaseModel):
@@ -51,18 +51,18 @@ class OllamaProvider(BaseLLMProvider):
             "messages": messages,
             "options": {
                 "temperature": temperature,
-                "num_ctx": 4096,
+                "num_ctx": settings.ollama_num_ctx,
             },
             "stream": False,
+            "think": settings.ollama_think,
         }
         if json_schema:
             payload["format"] = json_schema
 
-        async with httpx.AsyncClient(timeout=180.0) as client:
-            resp = await client.post(f"{self.base_url}/api/chat", json=payload)
-            if resp.status_code != 200:
-                raise RuntimeError(f"Ollama error {resp.status_code}: {resp.text}")
-            data = resp.json()
+        # Sequential lifecycle: free the embedding model before the LLM is loaded
+        if settings.embedding_provider == "ollama":
+            await unload_model(settings.embedding_model)
+        data = await ollama_post("/api/chat", payload)
 
         content = data.get("message", {}).get("content", "")
         prompt_tokens = data.get("prompt_eval_count", 0)

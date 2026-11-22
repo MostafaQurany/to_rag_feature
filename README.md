@@ -110,6 +110,19 @@ The `minio` storage backend speaks the plain S3 API through the `minio` client l
 S3-compatible server works (MinIO's community Docker images are no longer published, so compose
 ships SeaweedFS). Defaults are `TASK_EXECUTOR=fastapi_background` and `STORAGE_BACKEND=local`.
 
+Measured on this machine (RTX 2060 6 GB, Ollama, Docling weights downloaded):
+
+| Check | Result | Command |
+| --- | --- | --- |
+| 100,000 rows x 50 columns, full pipeline to staging | 576 s, peak RSS 165 MB (target < 300 MB), 100,000/100,000 rows staged | `scripts/bench_excel_100k.py` |
+| Decimal sum of 100,000 amounts | exact match, 0 drift | same |
+| PDF -> Docling -> Qwen3 embedding -> pgvector -> Qwen3.5 answer | 3/3 questions cite exactly the correct page | `scripts/verify_real_pdf_rag.py` |
+| Retrieval, 40 synthetic clauses / 20 pages | Recall@5 100 %, Recall@1 82 % | `scripts/bench_retrieval.py` |
+
+The retrieval corpus is synthetic and the PDF is a generated text PDF, so these numbers compare
+configurations; they do not prove accuracy on your real documents. Still not measured: OCR and
+table accuracy on scanned/Arabic PDFs (needs a labelled set), and recall on real policy corpora.
+
 Known limits: only `.xlsx` flows through the staging wizard (PDF/DOCX are indexed via
-`/knowledge/files/{id}/index`), answer quality depends on the configured Ollama model, and
-the retrieval/OCR/volume benchmarks in the plan have not been run.
+`/knowledge/files/{id}/index`), no Dockerfile for the API/worker (they run from the venv), and
+`/readyz` does not probe Ollama (see Settings for model reachability).
