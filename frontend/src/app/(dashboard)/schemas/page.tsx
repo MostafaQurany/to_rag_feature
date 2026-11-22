@@ -10,6 +10,9 @@ interface FieldDraft {
   is_key: boolean;
   precision: string;
   scale: string;
+  min_value: string;
+  references_schema: string;
+  references_field: string;
 }
 
 const emptyField = (): FieldDraft => ({
@@ -19,6 +22,9 @@ const emptyField = (): FieldDraft => ({
   is_key: false,
   precision: '',
   scale: '',
+  min_value: '',
+  references_schema: '',
+  references_field: '',
 });
 
 export default function SchemasPage() {
@@ -40,10 +46,28 @@ export default function SchemasPage() {
   const update = (i: number, patch: Partial<FieldDraft>) =>
     setFields((fs) => fs.map((f, idx) => (idx === i ? { ...f, ...patch } : f)));
 
+  // Fields a reference can point at: every field of the newest version of each existing schema
+  const referenceTargets = (schemaName: string): string[] => {
+    const versions = (schemas ?? []).filter((s) => s.name === schemaName);
+    const latest = versions.sort((a, b) => b.version - a.version)[0];
+    return latest ? latest.fields.map((x) => x.field_name) : [];
+  };
+  const schemaNames = Array.from(new Set((schemas ?? []).map((s) => s.name)));
+
   const create = async (e: React.FormEvent) => {
     e.preventDefault();
-    setBusy(true);
     setError(null);
+    for (const f of fields) {
+      if (f.min_value && Number.isNaN(Number(f.min_value))) {
+        setError(`'${f.field_name}': minimum must be a number.`);
+        return;
+      }
+      if (Boolean(f.references_schema) !== Boolean(f.references_field)) {
+        setError(`'${f.field_name}': choose both the referenced schema and its field, or neither.`);
+        return;
+      }
+    }
+    setBusy(true);
     try {
       await apiFetch('/schemas', {
         method: 'POST',
@@ -56,6 +80,9 @@ export default function SchemasPage() {
             is_key: f.is_key,
             precision: f.precision ? Number(f.precision) : null,
             scale: f.scale ? Number(f.scale) : null,
+            min_value: f.min_value && ['INTEGER', 'NUMERIC'].includes(f.data_type) ? f.min_value : null,
+            references_schema: f.references_schema || null,
+            references_field: f.references_schema ? f.references_field || null : null,
           })),
         }),
       });
@@ -99,6 +126,12 @@ export default function SchemasPage() {
                   {f.field_name} <span className="text-gray-400">{f.data_type}</span>
                   {f.is_key && <b className="ml-1 text-blue-700">key</b>}
                   {f.is_required && !f.is_key && <b className="ml-1 text-gray-500">required</b>}
+                  {f.min_value != null && <span className="ml-1 text-amber-700">≥ {Number(f.min_value)}</span>}
+                  {f.references_schema && (
+                    <span className="ml-1 text-emerald-700">
+                      → {f.references_schema}.{f.references_field}
+                    </span>
+                  )}
                 </li>
               ))}
             </ul>
@@ -128,6 +161,43 @@ export default function SchemasPage() {
                 <input placeholder="precision" value={f.precision} onChange={(e) => update(i, { precision: e.target.value })} className={`${input} w-20`} />
                 <input placeholder="scale" value={f.scale} onChange={(e) => update(i, { scale: e.target.value })} className={`${input} w-16`} />
               </>
+            )}
+            {(f.data_type === 'INTEGER' || f.data_type === 'NUMERIC') && (
+              <input
+                placeholder="min value"
+                title="Smallest allowed value (inclusive)"
+                inputMode="decimal"
+                value={f.min_value}
+                onChange={(e) => update(i, { min_value: e.target.value })}
+                className={`${input} w-24`}
+              />
+            )}
+            <select
+              value={f.references_schema}
+              title="Value must already exist in another schema"
+              onChange={(e) => update(i, { references_schema: e.target.value, references_field: '' })}
+              className={input}
+            >
+              <option value="">no reference</option>
+              {schemaNames.map((n) => (
+                <option key={n} value={n}>
+                  must exist in {n}
+                </option>
+              ))}
+            </select>
+            {f.references_schema && (
+              <select
+                value={f.references_field}
+                onChange={(e) => update(i, { references_field: e.target.value })}
+                className={input}
+              >
+                <option value="">field…</option>
+                {referenceTargets(f.references_schema).map((x) => (
+                  <option key={x} value={x}>
+                    {x}
+                  </option>
+                ))}
+              </select>
             )}
             <label className="text-xs text-gray-600">
               <input type="checkbox" checked={f.is_required} onChange={(e) => update(i, { is_required: e.target.checked })} /> required

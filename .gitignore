@@ -18,3 +18,6 @@ node_modules/
 .mypy_cache/
 .ruff_cache/
 *.log
+
+frontend/AGENTS.md
+frontend/CLAUDE.md

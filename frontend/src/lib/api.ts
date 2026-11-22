@@ -238,6 +238,9 @@ export interface SchemaField {
   data_type: string;
   is_required: boolean;
   is_key: boolean;
+  min_value?: string | null;
+  references_schema?: string | null;
+  references_field?: string | null;
 }
 
 export interface SchemaInfo {
