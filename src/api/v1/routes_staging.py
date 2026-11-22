@@ -11,7 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.api.v1.utils import parse_uuid as _parse_uuid
 from src.core.database import get_db_session
 from src.core.security import TokenData, get_current_user, require_roles
-from src.knowledge.indexing import index_committed_job
+from src.integrations.dispatcher import notify_event
+from src.knowledge.indexing import index_committed_job, reindex_entities
 from src.storage.models import StagingRecord
 from src.storage.versioning import DeletionsNotConfirmedError, DuplicateKeyError
 from src.validation.approval_workflow import (
@@ -20,6 +21,7 @@ from src.validation.approval_workflow import (
     RecordNotFoundError,
     approval_service,
 )
+from src.workers.dispatch import enqueue
 
 router = APIRouter(prefix="/staging", tags=["Staging & Human Approval Studio"])
 
@@ -150,7 +152,22 @@ async def approve_import_job(
     schedule_indexing = not result.already_committed and result.committed > 0
     if schedule_indexing:
         # Only approved data is embedded and published for search
-        background_tasks.add_task(index_committed_job, current_user.tenant_id, job_id)
+        enqueue(background_tasks, index_committed_job, current_user.tenant_id, job_id)
+    if not result.already_committed:
+        enqueue(
+            background_tasks,
+            notify_event,
+            current_user.tenant_id,
+            "import_job.approved",
+            {
+                "job_id": job_id,
+                "created": result.created,
+                "updated": result.updated,
+                "unchanged": result.unchanged,
+                "retired": result.retired,
+            },
+            job_id,
+        )
 
     if result.already_committed:
         message = f"Job was already committed ({result.committed} entities). Nothing changed."
@@ -171,4 +188,46 @@ async def approve_import_job(
         already_committed=result.already_committed,
         indexing_scheduled=schedule_indexing,
         message=message,
+    )
+
+
+class RollbackResponse(BaseModel):
+    job_id: str
+    status: str
+    removed: int
+    restored: int
+    message: str
+
+
+@router.post("/{job_id}/rollback", response_model=RollbackResponse)
+async def rollback_import_job(
+    job_id: str,
+    background_tasks: BackgroundTasks,
+    current_user: TokenData = Depends(require_roles("ADMIN")),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Undo a committed import (administrators only)."""
+    _parse_uuid(job_id, "job_id")
+    try:
+        result = await approval_service.rollback_job(current_user.tenant_id, job_id, db)
+    except RecordNotFoundError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+    except JobStateError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
+    enqueue(
+        background_tasks,
+        notify_event,
+        current_user.tenant_id,
+        "import_job.rolled_back",
+        {"job_id": job_id, "removed": result.removed, "restored": result.restored},
+        job_id,
+    )
+    if result.restored_ids:
+        enqueue(background_tasks, reindex_entities, current_user.tenant_id, result.restored_ids)
+    return RollbackResponse(
+        job_id=job_id,
+        status="ROLLED_BACK",
+        removed=result.removed,
+        restored=result.restored,
+        message=f"Removed {result.removed} records and restored {result.restored} earlier versions.",
     )

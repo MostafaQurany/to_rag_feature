@@ -16,8 +16,10 @@ class WebhookEvent:
         event_name: str,
         tenant_id: str,
         payload: dict[str, Any],
+        event_id: str | None = None,
     ):
-        self.event_id = str(uuid.uuid4())
+        # A caller-supplied deterministic id lets receivers de-duplicate retries
+        self.event_id = event_id or str(uuid.uuid4())
         self.event_name = event_name
         self.tenant_id = tenant_id
         self.timestamp = int(time.time())

@@ -7,9 +7,11 @@ decompression-bomb limits.
 
 import asyncio
 import hashlib
+import tempfile
 import uuid
 import zipfile
 from pathlib import Path
+from typing import Any
 
 from fastapi import HTTPException, UploadFile, status
 
@@ -39,10 +41,62 @@ def _bad_request(detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
 
 
+S3_PREFIX = "s3://"
+
+
 class SecureFileStore:
     def __init__(self, base_dir: str = "data/raw"):
         self.base_dir = Path(base_dir)
         self.base_dir.mkdir(parents=True, exist_ok=True)
+        self._minio: Any = None
+
+    # ---- object storage (MinIO / S3 API) -------------------------------------------------
+    @property
+    def use_object_storage(self) -> bool:
+        return settings.storage_backend == "minio"
+
+    def _client(self) -> Any:
+        if self._minio is None:
+            from minio import Minio
+
+            self._minio = Minio(
+                settings.minio_endpoint,
+                access_key=settings.minio_access_key,
+                secret_key=settings.minio_secret_key,
+                secure=settings.minio_secure,
+            )
+            if not self._minio.bucket_exists(settings.minio_bucket_name):
+                self._minio.make_bucket(settings.minio_bucket_name)
+        return self._minio
+
+    @staticmethod
+    def _split_s3(storage_path: str) -> tuple[str, str]:
+        bucket, _, key = storage_path[len(S3_PREFIX) :].partition("/")
+        return bucket, key
+
+    async def materialize(self, storage_path: str) -> str:
+        """Return a local filesystem path for a stored file (downloads object-store files)."""
+        if not storage_path.startswith(S3_PREFIX):
+            return storage_path
+        bucket, key = self._split_s3(storage_path)
+        cache_dir = Path(tempfile.gettempdir()) / "onboarding_object_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        target = cache_dir / (hashlib.sha256(key.encode()).hexdigest() + Path(key).suffix)
+        if not target.exists():
+            await asyncio.to_thread(self._client().fget_object, bucket, key, str(target))
+        return str(target)
+
+    async def delete(self, storage_path: str) -> None:
+        """Remove a stored binary (local file or object). Missing files are ignored."""
+        if storage_path.startswith(S3_PREFIX):
+            bucket, key = self._split_s3(storage_path)
+            await asyncio.to_thread(self._client().remove_object, bucket, key)
+            cached = Path(tempfile.gettempdir()) / "onboarding_object_cache" / (
+                hashlib.sha256(key.encode()).hexdigest() + Path(key).suffix
+            )
+            cached.unlink(missing_ok=True)
+        else:
+            Path(storage_path).unlink(missing_ok=True)
 
     def validate_magic_bytes(self, content: bytes, file_name: str) -> str:
         """Validate actual file signature matches allowed extension."""
@@ -124,6 +178,20 @@ class SecureFileStore:
             raise
 
         mime_type = upload_file.content_type or f"application/{ext}"
+        if self.use_object_storage:
+            key = f"tenants/{tenant_part}/quarantine/{target_path.name}"
+            try:
+                await asyncio.to_thread(
+                    lambda: self._client().fput_object(settings.minio_bucket_name, key, str(target_path))
+                )
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Object storage is unavailable.",
+                ) from exc
+            finally:
+                target_path.unlink(missing_ok=True)  # local copy was only scratch space
+            return f"{S3_PREFIX}{settings.minio_bucket_name}/{key}", digest.hexdigest(), size, mime_type
         return str(target_path), digest.hexdigest(), size, mime_type
 
 

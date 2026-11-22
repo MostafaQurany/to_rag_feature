@@ -42,7 +42,9 @@ class CommitStats:
     unchanged: int = 0
     retired: int = 0
     missing_from_snapshot: int = 0
-    entity_ids: list[uuid.UUID] = field(default_factory=list)
+    entity_ids: list[uuid.UUID] = field(default_factory=list)  # created by this commit
+    superseded_ids: list[uuid.UUID] = field(default_factory=list)  # older versions made non-current
+    retired_ids: list[uuid.UUID] = field(default_factory=list)  # retired by a full snapshot
 
     @property
     def written(self) -> int:
@@ -110,6 +112,7 @@ async def commit_records(
         for ent in missing:
             ent.is_current = False
             stats.retired += 1
+            stats.retired_ids.append(ent.id)
 
     new_entities: list[tuple[StagingRecord, Entity]] = []
 
@@ -135,6 +138,7 @@ async def commit_records(
             continue
         else:
             existing.is_current = False
+            stats.superseded_ids.append(existing.id)
             entity = Entity(
                 tenant_id=tenant_id,
                 schema_id=schema_id,

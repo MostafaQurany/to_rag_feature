@@ -19,6 +19,7 @@ from src.schemas.registry import schema_registry
 from src.storage.file_store import file_store
 from src.storage.models import DocumentFile, ImportJob, SchemaDefinition
 from src.validation.deterministic import json_safe
+from src.workers.dispatch import enqueue
 
 router = APIRouter(prefix="/projects", tags=["Import Projects & File Intake"])
 
@@ -249,8 +250,9 @@ async def analyze_job_file(
     """Read sheet names, headers, row counts and a short preview of the uploaded spreadsheet."""
     job = await _load_job(db, current_user, job_id)
     file_row = _spreadsheet_of(job)
+    local_file = await file_store.materialize(file_row.storage_path)
     doc = await asyncio.to_thread(
-        ExcelStreamParser().parse_sync, file_row.storage_path, str(file_row.id), file_row.file_name
+        ExcelStreamParser().parse_sync, local_file, str(file_row.id), file_row.file_name
     )
     return JobAnalysis(
         file_id=str(file_row.id),
@@ -303,7 +305,7 @@ async def process_job(
     field_names = {f.field_name for f in fields}
 
     headers = await asyncio.to_thread(
-        ExcelStreamParser().read_headers, file_row.storage_path, req.sheet_name
+        ExcelStreamParser().read_headers, await file_store.materialize(file_row.storage_path), req.sheet_name
     )
     unknown_sources = [src for src in req.mapping if src not in headers]
     unknown_targets = [t for t in req.mapping.values() if t not in field_names]
@@ -335,5 +337,5 @@ async def process_job(
     await db.commit()
     await db.refresh(job, attribute_names=["files"])
 
-    background_tasks.add_task(run_import_pipeline, current_user.tenant_id, str(job.id))
+    enqueue(background_tasks, run_import_pipeline, current_user.tenant_id, str(job.id))
     return _job_response(job)

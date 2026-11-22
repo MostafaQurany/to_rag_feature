@@ -9,7 +9,9 @@ const NAV = [
   { href: '/dashboard', label: 'Dashboard' },
   { href: '/import', label: 'Imports' },
   { href: '/schemas', label: 'Schemas' },
+  { href: '/explorer', label: 'Explorer' },
   { href: '/knowledge', label: 'Knowledge' },
+  { href: '/settings', label: 'Settings' },
 ];
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {

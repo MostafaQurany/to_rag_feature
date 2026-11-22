@@ -1,6 +1,5 @@
 """AI Knowledge Search and pgvector Retrieval Router."""
 
-import os
 import uuid
 from typing import Any
 
@@ -19,6 +18,7 @@ from src.knowledge.hybrid_retriever import retriever
 from src.knowledge.indexing import insert_chunks
 from src.knowledge.synthesis import CitedAnswer, synthesizer
 from src.parsers import get_parser_for_file
+from src.storage.file_store import file_store
 from src.storage.models import DocumentChunk, DocumentFile
 
 router = APIRouter(prefix="/knowledge", tags=["AI Knowledge Search & pgvector RAG"])
@@ -134,7 +134,9 @@ async def index_document_file(
 
     try:
         parser = get_parser_for_file(file_row.file_name)
-        parsed = await parser.parse(file_row.storage_path, str(file_row.id), file_row.file_name)
+        parsed = await parser.parse(
+            await file_store.materialize(file_row.storage_path), str(file_row.id), file_row.file_name
+        )
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -195,8 +197,5 @@ async def delete_file_and_chunks(
     storage_path = file_row.storage_path
     await db.delete(file_row)
     await db.commit()
-    try:
-        os.remove(storage_path)
-    except FileNotFoundError:
-        pass
+    await file_store.delete(storage_path)
     return {"status": "deleted", "chunks_removed": int(chunks.rowcount or 0)}  # type: ignore[attr-defined]

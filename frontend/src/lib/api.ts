@@ -311,3 +311,108 @@ export const approveJob = (jobId: string, confirmDeletions = false) =>
     `/staging/${jobId}/approve${confirmDeletions ? '?confirm_deletions=true' : ''}`,
     { method: 'POST' },
   );
+
+/* ---------- Rollback ---------- */
+
+export interface RollbackResult {
+  job_id: string;
+  status: string;
+  removed: number;
+  restored: number;
+  message: string;
+}
+
+export const rollbackJob = (jobId: string) =>
+  apiFetch<RollbackResult>(`/staging/${jobId}/rollback`, { method: 'POST' });
+
+/* ---------- Data Explorer ---------- */
+
+export interface EntityItem {
+  id: string;
+  schema_id: string;
+  schema_name: string;
+  external_key: string | null;
+  version: number;
+  is_current: boolean;
+  attributes: Record<string, unknown>;
+  provenance: Record<string, unknown>;
+}
+
+export const listEntities = (params: {
+  schema_id?: string;
+  q?: string;
+  current_only?: boolean;
+  limit: number;
+  offset: number;
+}) => {
+  const qs = new URLSearchParams();
+  if (params.schema_id) qs.set('schema_id', params.schema_id);
+  if (params.q) qs.set('q', params.q);
+  qs.set('current_only', String(params.current_only ?? true));
+  qs.set('limit', String(params.limit));
+  qs.set('offset', String(params.offset));
+  return apiFetch<{ total: number; items: EntityItem[] }>(`/entities?${qs.toString()}`);
+};
+
+/** Download the CSV through fetch so the Authorization header is sent. */
+export async function downloadEntitiesCsv(schema_id: string, q?: string): Promise<void> {
+  const token = getToken();
+  const qs = new URLSearchParams({ schema_id });
+  if (q) qs.set('q', q);
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}/api/v1/entities/export.csv?${qs.toString()}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+  } catch {
+    throw new ApiError(0, 'Cannot reach the API server.');
+  }
+  if (!res.ok) throw new ApiError(res.status, `Export failed (${res.status}).`);
+  const url = URL.createObjectURL(await res.blob());
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'entities.csv';
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+/* ---------- Settings ---------- */
+
+export interface SystemStatus {
+  app_env: string;
+  storage_backend: string;
+  task_executor: string;
+  embedding_provider: string;
+  embedding_model: string;
+  embedding_dimension: number;
+  llm_provider: string;
+  llm_model: string;
+  llm_reachable: boolean | null;
+  supported_webhook_events: string[];
+}
+
+export const getSystemStatus = () => apiFetch<SystemStatus>('/settings/system');
+
+export interface Webhook {
+  id: string;
+  url: string;
+  events: string[];
+  is_active: boolean;
+  secret?: string | null;
+}
+
+export interface WebhookDelivery {
+  event_id: string;
+  event_name: string;
+  status: string;
+  attempts: number;
+  last_error: string | null;
+  subscription_id: string;
+}
+
+export const listWebhooks = () => apiFetch<Webhook[]>('/settings/webhooks');
+export const createWebhook = (url: string, events: string[]) =>
+  apiFetch<Webhook>('/settings/webhooks', { method: 'POST', body: JSON.stringify({ url, events }) });
+export const deleteWebhook = (id: string) =>
+  apiFetch<{ status: string }>(`/settings/webhooks/${id}`, { method: 'DELETE' });
+export const listDeliveries = () => apiFetch<WebhookDelivery[]>('/settings/webhooks/deliveries');

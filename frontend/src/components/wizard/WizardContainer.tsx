@@ -11,6 +11,8 @@ import {
   listSchemas,
   listStaging,
   processJob,
+  rollbackJob,
+  getSession,
   suggestMapping,
   uploadFile,
   type ApprovalResult,
@@ -72,8 +74,9 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
   const [needsDeletionConfirm, setNeedsDeletionConfirm] = useState(false);
   const [confirmDeletions, setConfirmDeletions] = useState(false);
   const [approval, setApproval] = useState<ApprovalResult | null>(null);
+  const [rollbackMessage, setRollbackMessage] = useState<string | null>(null);
 
-  const committed = approval !== null || job?.status === 'COMMITTED';
+  const committed = approval !== null || job?.status === 'COMMITTED' || job?.status === 'ROLLED_BACK';
 
   const goto = useCallback((n: number) => {
     setStep(n);
@@ -101,7 +104,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
         if (j.status === 'STAGING') {
           setRecords(await listStaging(j.id));
           goto(5);
-        } else if (j.status === 'COMMITTED') {
+        } else if (j.status === 'COMMITTED' || j.status === 'ROLLED_BACK') {
           goto(8);
         } else if (j.status === 'FAILED') {
           setError(j.error_message ?? 'Processing failed.');
@@ -241,6 +244,15 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
       await refreshJob(job.id);
     });
 
+  const onRollback = () =>
+    run(async () => {
+      if (!job) return;
+      const res = await rollbackJob(job.id);
+      setRollbackMessage(res.message);
+      setApproval(null);
+      await refreshJob(job.id);
+    });
+
   const onCellEdit = async (recordId: string, field: string, value: string): Promise<string | null> => {
     if (!job) return 'No job.';
     try {
@@ -372,7 +384,15 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
               setConfirmDeletions={setConfirmDeletions}
             />
           )}
-          {step === 8 && <Step8Complete result={approval} jobStatus={job?.status ?? ''} />}
+          {step === 8 && (
+            <Step8Complete
+              result={approval}
+              jobStatus={job?.status ?? ''}
+              canRollback={getSession()?.role === 'ADMIN'}
+              onRollback={onRollback}
+              rollbackMessage={rollbackMessage}
+            />
+          )}
         </div>
 
         <div className="flex justify-between items-center mt-8 pt-4 border-t border-gray-200">

@@ -12,9 +12,11 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy import text
 
 from src.api.v1.routes_auth import router as auth_router
+from src.api.v1.routes_entities import router as entities_router
 from src.api.v1.routes_knowledge import router as knowledge_router
 from src.api.v1.routes_projects import router as projects_router
 from src.api.v1.routes_schemas import router as schemas_router
+from src.api.v1.routes_settings import router as settings_router
 from src.api.v1.routes_staging import router as staging_router
 from src.core.config import settings
 from src.core.database import async_session_factory
@@ -50,6 +52,8 @@ app.include_router(projects_router, prefix="/api/v1")
 app.include_router(schemas_router, prefix="/api/v1")
 app.include_router(staging_router, prefix="/api/v1")
 app.include_router(knowledge_router, prefix="/api/v1")
+app.include_router(entities_router, prefix="/api/v1")
+app.include_router(settings_router, prefix="/api/v1")
 
 
 @app.get("/", include_in_schema=False)

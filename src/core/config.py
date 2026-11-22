@@ -42,10 +42,12 @@ class Settings(BaseSettings):
     minio_access_key: str = Field(default="minioadmin", alias="MINIO_ACCESS_KEY")
     minio_secret_key: str = Field(default="minioadminpassword", alias="MINIO_SECRET_KEY")
     minio_bucket_name: str = Field(default="company-files", alias="MINIO_BUCKET_NAME")
+    minio_secure: bool = Field(default=False, alias="MINIO_SECURE")
 
     # Redis & Tasks
     redis_url: str = Field(default="redis://127.0.0.1:6380/0", alias="REDIS_URL")
-    task_executor: str = Field(default="fastapi_background", alias="TASK_EXECUTOR")
+    task_executor: str = Field(default="fastapi_background", alias="TASK_EXECUTOR")  # or "celery"
+    db_null_pool: bool = Field(default=False, alias="DB_NULL_POOL")
 
     # AI Models
     llm_provider: str = Field(default="ollama", alias="LLM_PROVIDER")

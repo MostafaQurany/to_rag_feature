@@ -4,19 +4,69 @@ import React from 'react';
 import Link from 'next/link';
 import type { ApprovalResult } from '@/lib/api';
 
+function RollbackPanel({
+  canRollback,
+  onRollback,
+  message,
+}: {
+  canRollback: boolean;
+  onRollback: () => void;
+  message: string | null;
+}) {
+  return (
+    <div className="p-4 bg-white border border-gray-200 rounded-xl text-xs text-gray-600 space-y-2">
+      {message && <div className="text-emerald-800">{message}</div>}
+      {canRollback && (
+        <>
+          <div>
+            Roll back removes the records this import created and restores any earlier versions it replaced.
+            Administrators only.
+          </div>
+          <button
+            onClick={() => {
+              if (window.confirm('Roll back this import? Records it created will be removed.')) onRollback();
+            }}
+            className="px-3 py-1.5 border border-red-300 text-red-700 rounded-lg font-semibold hover:bg-red-50"
+          >
+            Roll back this import
+          </button>
+        </>
+      )}
+    </div>
+  );
+}
+
 export default function Step8Complete({
   result,
   jobStatus,
+  canRollback,
+  onRollback,
+  rollbackMessage,
 }: {
   result: ApprovalResult | null;
   jobStatus: string;
+  canRollback: boolean;
+  onRollback: () => void;
+  rollbackMessage: string | null;
 }) {
+  if (jobStatus === 'ROLLED_BACK') {
+    return (
+      <div className="max-w-2xl p-4 bg-amber-50 border border-amber-200 text-amber-900 rounded-xl text-sm">
+        {rollbackMessage ?? 'This import was rolled back.'}
+      </div>
+    );
+  }
   if (!result) {
     return (
-      <div className="max-w-2xl p-4 bg-white border border-gray-200 rounded-xl text-sm text-gray-700">
-        {jobStatus === 'COMMITTED'
-          ? 'This import was already committed. No further changes are possible.'
-          : 'This import has not been committed yet.'}
+      <div className="max-w-2xl space-y-4">
+        <div className="p-4 bg-white border border-gray-200 rounded-xl text-sm text-gray-700">
+          {jobStatus === 'COMMITTED'
+            ? 'This import was already committed. No further changes are possible.'
+            : 'This import has not been committed yet.'}
+        </div>
+        {jobStatus === 'COMMITTED' && (
+          <RollbackPanel canRollback={canRollback} onRollback={onRollback} message={rollbackMessage} />
+        )}
       </div>
     );
   }
@@ -44,6 +94,7 @@ export default function Step8Complete({
           ? 'Indexing for search has been started in the background. It becomes searchable shortly.'
           : 'No new content needed indexing.'}
       </p>
+ <RollbackPanel canRollback={canRollback} onRollback={onRollback} message={rollbackMessage} />
       <div className="flex gap-3">
         <Link href="/knowledge" className="px-4 py-2 bg-blue-600 text-white rounded-lg text-xs font-semibold">
           Search the knowledge base

@@ -30,5 +30,18 @@ services:
       timeout: 5s
       retries: 5
 
+  # S3-compatible object storage (MinIO's community images are no longer published).
+  # The app talks to it with the standard S3 API via the `minio` client library.
+  s3:
+    image: chrislusf/seaweedfs:latest
+    container_name: to_rag_s3
+    restart: unless-stopped
+    command: server -s3 -dir=/data -s3.port=8333
+    ports:
+      - "9002:8333"
+    volumes:
+      - s3_data:/data
+
 volumes:
   postgres_data:
+  s3_data:

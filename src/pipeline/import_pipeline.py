@@ -18,6 +18,7 @@ from sqlalchemy import delete, select
 from src.core.database import tenant_context
 from src.parsers.excel_streamer import ExcelStreamParser
 from src.schemas.registry import schema_registry
+from src.storage.file_store import file_store
 from src.storage.models import DocumentFile, ImportJob, StagingRecord
 from src.validation.dedup import entity_deduplicator
 from src.validation.deterministic import (
@@ -97,9 +98,10 @@ async def _process(tenant_id: str, job_uuid: uuid.UUID) -> None:
         await db.execute(delete(StagingRecord).where(StagingRecord.import_job_id == job_uuid))
 
         parser = ExcelStreamParser(batch_size=BATCH_SIZE)
-        headers = await asyncio.to_thread(parser.read_headers, file_row.storage_path, sheet_name)
+        local_file = await file_store.materialize(file_row.storage_path)
+        headers = await asyncio.to_thread(parser.read_headers, local_file, sheet_name)
         col_letter = {h: get_column_letter(i + 1) for i, h in enumerate(headers)}
-        rows_iter = parser.stream_rows(file_row.storage_path, sheet_name)
+        rows_iter = parser.stream_rows(local_file, sheet_name)
 
         seen_keys: dict[str, int] = {}
         counts = {"total": 0, "valid": 0, "warning": 0, "critical": 0}

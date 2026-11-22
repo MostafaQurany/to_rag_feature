@@ -232,3 +232,34 @@ async def test_full_snapshot_requires_confirmation_to_retire_missing_records() -
         ok = await client.post(f"/api/v1/staging/{snap}/approve?confirm_deletions=true", headers=_auth(t))
         assert ok.status_code == 200, ok.text
         assert ok.json()["retired"] == 1
+
+
+@pytest.mark.asyncio
+async def test_rollback_restores_previous_versions_and_blocks_when_superseded() -> None:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        t = await _register(client)
+        first = await _seed_job(t, [_row("LN-1", "1000"), _row("LN-2", "2000")])
+        assert (await client.post(f"/api/v1/staging/{first}/approve", headers=_auth(t))).status_code == 200
+        second = await _seed_job(t, [_row("LN-1", "1500"), _row("LN-3", "3000")])
+        assert (await client.post(f"/api/v1/staging/{second}/approve", headers=_auth(t))).status_code == 200
+
+        # The first job's LN-1 was superseded by the second job -> cannot roll back first yet
+        blocked = await client.post(f"/api/v1/staging/{first}/rollback", headers=_auth(t))
+        assert blocked.status_code == 409
+
+        ok = await client.post(f"/api/v1/staging/{second}/rollback", headers=_auth(t))
+        assert ok.status_code == 200, ok.text
+        assert (ok.json()["removed"], ok.json()["restored"]) == (2, 1)
+
+        async with tenant_context(t["tenant_id"]) as db:
+            rows = (
+                await db.execute(
+                    select(Entity.attributes["contract_number"].astext, Entity.version, Entity.is_current)
+                )
+            ).all()
+        assert sorted(rows) == [("LN-1", 1, True), ("LN-2", 1, True)]
+
+        # Not repeatable, and now the first job can be rolled back
+        assert (await client.post(f"/api/v1/staging/{second}/rollback", headers=_auth(t))).status_code == 409
+        assert (await client.post(f"/api/v1/staging/{first}/rollback", headers=_auth(t))).status_code == 200
+        assert await _entity_count(t) == 0

@@ -71,6 +71,63 @@ def entity_to_text(schema_name: str, attributes: dict[str, Any]) -> str:
     return f"{schema_name} | " + "; ".join(parts)
 
 
+async def _index_entities(db: AsyncSession, tenant_uuid: uuid.UUID, entities: list[Entity]) -> int:
+    """Embed and publish chunks for already-approved entities (replacing older chunks per key)."""
+    if not entities:
+        return 0
+    schema_names = {
+        s.id: s.name
+        for s in (
+            await db.execute(
+                select(SchemaDefinition).where(SchemaDefinition.id.in_({e.schema_id for e in entities}))
+            )
+        ).scalars()
+    }
+    file_ids = {
+        uuid.UUID(str(e.provenance_summary["file_id"]))
+        for e in entities
+        if e.provenance_summary.get("file_id")
+    }
+    existing_files = set(
+        (await db.execute(select(DocumentFile.id).where(DocumentFile.id.in_(file_ids)))).scalars()
+    )
+
+    by_file: dict[uuid.UUID, list[tuple[str, dict[str, Any]]]] = {}
+    for e in entities:
+        raw_fid = e.provenance_summary.get("file_id")
+        if not raw_fid or uuid.UUID(str(raw_fid)) not in existing_files:
+            continue
+        if e.external_key:  # a newer version replaces the older chunk
+            await db.execute(
+                delete(DocumentChunk).where(
+                    DocumentChunk.tenant_id == tenant_uuid,
+                    DocumentChunk.provenance["external_key"].astext == e.external_key,
+                    DocumentChunk.provenance["schema_id"].astext == str(e.schema_id),
+                )
+            )
+        name = schema_names.get(e.schema_id, "Record")
+        by_file.setdefault(uuid.UUID(str(raw_fid)), []).append(
+            (
+                entity_to_text(name, e.attributes),
+                {
+                    "file_name": e.provenance_summary.get("file_name", "import"),
+                    "page_no": None,
+                    "sheet": e.provenance_summary.get("sheet"),
+                    "row": e.provenance_summary.get("row"),
+                    "section_title": name,
+                    "entity_id": str(e.id),
+                    "external_key": e.external_key,
+                    "schema_id": str(e.schema_id),
+                },
+            )
+        )
+
+    total = 0
+    for file_id, items in by_file.items():
+        total += await insert_chunks(db, tenant_uuid, file_id, items, publish=True)
+    return total
+
+
 async def index_committed_job(tenant_id: str, job_id: str) -> int:
     """Index entities written by an approved job. Runs only after human approval."""
     tenant_uuid = uuid.UUID(tenant_id)
@@ -86,64 +143,29 @@ async def index_committed_job(tenant_id: str, job_id: str) -> int:
                     )
                 ).scalars()
             )
-            if not entities:
-                return 0
-
-            schema_names = {
-                s.id: s.name
-                for s in (
-                    await db.execute(
-                        select(SchemaDefinition).where(
-                            SchemaDefinition.id.in_({e.schema_id for e in entities})
-                        )
-                    )
-                ).scalars()
-            }
-            file_ids = {
-                uuid.UUID(str(e.provenance_summary["file_id"]))
-                for e in entities
-                if e.provenance_summary.get("file_id")
-            }
-            existing_files = set(
-                (
-                    await db.execute(select(DocumentFile.id).where(DocumentFile.id.in_(file_ids)))
-                ).scalars()
-            )
-
-            by_file: dict[uuid.UUID, list[tuple[str, dict[str, Any]]]] = {}
-            for e in entities:
-                raw_fid = e.provenance_summary.get("file_id")
-                if not raw_fid or uuid.UUID(str(raw_fid)) not in existing_files:
-                    continue
-                if e.external_key:  # a newer version replaces the older chunk
-                    await db.execute(
-                        delete(DocumentChunk).where(
-                            DocumentChunk.tenant_id == tenant_uuid,
-                            DocumentChunk.provenance["external_key"].astext == e.external_key,
-                            DocumentChunk.provenance["schema_id"].astext == str(e.schema_id),
-                        )
-                    )
-                name = schema_names.get(e.schema_id, "Record")
-                by_file.setdefault(uuid.UUID(str(raw_fid)), []).append(
-                    (
-                        entity_to_text(name, e.attributes),
-                        {
-                            "file_name": e.provenance_summary.get("file_name", "import"),
-                            "page_no": None,
-                            "sheet": e.provenance_summary.get("sheet"),
-                            "row": e.provenance_summary.get("row"),
-                            "section_title": name,
-                            "entity_id": str(e.id),
-                            "external_key": e.external_key,
-                            "schema_id": str(e.schema_id),
-                        },
-                    )
-                )
-
-            total = 0
-            for file_id, items in by_file.items():
-                total += await insert_chunks(db, tenant_uuid, file_id, items, publish=True)
-            return total
+            return await _index_entities(db, tenant_uuid, entities)
     except Exception:
         logger.exception("Indexing of committed job %s failed", job_id)
+        return 0
+
+
+async def reindex_entities(tenant_id: str, entity_ids: list[str]) -> int:
+    """Re-index specific entities (used after a rollback restores older versions)."""
+    tenant_uuid = uuid.UUID(tenant_id)
+    try:
+        async with tenant_context(tenant_id) as db:
+            entities = list(
+                (
+                    await db.execute(
+                        select(Entity).where(
+                            Entity.tenant_id == tenant_uuid,
+                            Entity.id.in_([uuid.UUID(i) for i in entity_ids]),
+                            Entity.is_current.is_(True),
+                        )
+                    )
+                ).scalars()
+            )
+            return await _index_entities(db, tenant_uuid, entities)
+    except Exception:
+        logger.exception("Re-indexing after rollback failed")
         return 0

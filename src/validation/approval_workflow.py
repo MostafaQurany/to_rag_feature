@@ -9,11 +9,11 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.schemas.registry import schema_registry
-from src.storage.models import Entity, EntityCorrection, ImportJob, StagingRecord
+from src.storage.models import DocumentChunk, Entity, EntityCorrection, ImportJob, StagingRecord
 from src.storage.versioning import commit_records
 from src.validation.deterministic import deterministic_validator, json_safe, status_from_errors
 
@@ -195,6 +195,15 @@ class ApprovalWorkflowService:
         )
 
         job.status = "COMMITTED"
+        # Remember exactly what this commit touched so it can be rolled back precisely
+        job.config = {
+            **(job.config or {}),
+            "commit": {
+                "created_entity_ids": [str(i) for i in stats.entity_ids],
+                "superseded_entity_ids": [str(i) for i in stats.superseded_ids],
+                "retired_entity_ids": [str(i) for i in stats.retired_ids],
+            },
+        }
         await db.commit()
         return CommitResult(
             committed=stats.written,
@@ -205,6 +214,91 @@ class ApprovalWorkflowService:
             unchanged=stats.unchanged,
             retired=stats.retired,
         )
+
+
+    async def rollback_job(
+        self, tenant_id: str, job_id: str, db: AsyncSession
+    ) -> "RollbackResult":
+        """Undo a committed import: remove what it created, restore what it superseded/retired."""
+        tenant_uuid = uuid.UUID(tenant_id)
+        job = await self._get_job(db, tenant_uuid, uuid.UUID(job_id), lock=True)
+        if job.status != "COMMITTED":
+            raise JobStateError(f"Job is '{job.status}'; only COMMITTED jobs can be rolled back.")
+
+        commit_info = (job.config or {}).get("commit")
+        if commit_info is None:
+            raise JobStateError("This job has no rollback information (committed before rollback support).")
+
+        created_ids = [uuid.UUID(i) for i in commit_info["created_entity_ids"]]
+        restore_ids = [
+            uuid.UUID(i) for i in commit_info["superseded_entity_ids"] + commit_info["retired_entity_ids"]
+        ]
+
+        created = list(
+            (
+                await db.execute(
+                    select(Entity).where(Entity.id.in_(created_ids), Entity.tenant_id == tenant_uuid).with_for_update()
+                )
+            ).scalars()
+        )
+        # A later import that built on these entities must be rolled back first
+        for ent in created:
+            if ent.external_key is None:
+                continue
+            newer = (
+                await db.execute(
+                    select(func.count())
+                    .select_from(Entity)
+                    .where(
+                        Entity.tenant_id == tenant_uuid,
+                        Entity.schema_id == ent.schema_id,
+                        Entity.external_key == ent.external_key,
+                        Entity.version > ent.version,
+                    )
+                )
+            ).scalar_one()
+            if newer:
+                raise JobStateError(
+                    "A later import changed records created by this job. Roll that import back first."
+                )
+
+        # Keep the audit trail of human corrections, but detach it from the entities being removed
+        await db.execute(
+            update(EntityCorrection)
+            .where(EntityCorrection.entity_id.in_(created_ids))
+            .values(entity_id=None)
+        )
+        chunk_ids = [str(e.id) for e in created]
+        if chunk_ids:
+            await db.execute(
+                delete(DocumentChunk).where(
+                    DocumentChunk.tenant_id == tenant_uuid,
+                    DocumentChunk.provenance["entity_id"].astext.in_(chunk_ids),
+                )
+            )
+        for ent in created:
+            await db.delete(ent)
+        await db.flush()
+
+        restored = 0
+        if restore_ids:
+            res = await db.execute(
+                update(Entity)
+                .where(Entity.id.in_(restore_ids), Entity.tenant_id == tenant_uuid)
+                .values(is_current=True)
+            )
+            restored = int(res.rowcount or 0)  # type: ignore[attr-defined]
+
+        job.status = "ROLLED_BACK"
+        await db.commit()
+        return RollbackResult(removed=len(created), restored=restored, restored_ids=[str(i) for i in restore_ids])
+
+
+@dataclass
+class RollbackResult:
+    removed: int
+    restored: int
+    restored_ids: list[str]
 
 
 approval_service = ApprovalWorkflowService()

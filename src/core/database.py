@@ -34,12 +34,13 @@ is_test_env = settings.app_env == "test" or bool(os.environ.get("PYTEST_CURRENT_
 
 
 def _make_engine(url: str, pool_size: int, max_overflow: int) -> AsyncEngine:
+    use_null_pool = is_test_env or settings.db_null_pool
     return create_async_engine(
         url,
         echo=(settings.log_level.upper() == "DEBUG"),
         pool_pre_ping=True,
-        poolclass=NullPool if is_test_env else None,
-        **({} if is_test_env else {"pool_size": pool_size, "max_overflow": max_overflow}),
+        poolclass=NullPool if use_null_pool else None,
+        **({} if use_null_pool else {"pool_size": pool_size, "max_overflow": max_overflow}),
     )
 
 
