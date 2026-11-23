@@ -293,6 +293,24 @@ export const suggestSchema = (source_headers: string[], sample_rows: Record<stri
     body: JSON.stringify({ source_headers, sample_rows }),
   });
 
+export interface RuleSuggestion {
+  field_name: string;
+  changes: Record<string, string | number>;
+  reasons: string[];
+}
+
+export const suggestRules = (schemaId: string, field_names: string[]) =>
+  apiFetch<RuleSuggestion[]>(`/schemas/${schemaId}/suggest-rules`, {
+    method: 'POST',
+    body: JSON.stringify({ field_names }),
+  });
+
+export const applyRules = (schemaId: string, rules: RuleSuggestion[]) =>
+  apiFetch<{ applied: number }>(`/schemas/${schemaId}/apply-rules`, {
+    method: 'POST',
+    body: JSON.stringify({ rules: rules.map((r) => ({ field_name: r.field_name, ...r.changes })) }),
+  });
+
 export interface NewColumn {
   source_column: string;
   sample_values: string[];

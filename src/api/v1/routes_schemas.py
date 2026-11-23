@@ -6,7 +6,7 @@ from decimal import Decimal
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_serializer
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -17,6 +17,7 @@ from src.core.security import TokenData, get_current_user, require_roles
 from src.schemas.inference import infer_type, slug_field_name
 from src.schemas.mapping_engine import MappingSuggestionPayload, mapping_engine
 from src.schemas.registry import schema_registry
+from src.schemas.rules import FieldRuleState, suggest_rules
 from src.storage.models import SchemaDefinition, SchemaField
 
 router = APIRouter(prefix="/schemas", tags=["Schema & Mapping Studio"])
@@ -60,6 +61,11 @@ class SchemaFieldSummary(BaseModel):
     min_value: Decimal | None = None
     references_schema: str | None = None
     references_field: str | None = None
+
+    @field_serializer("min_value")
+    def _plain_decimal(self, value: Decimal | None) -> str | None:
+        # the column is NUMERIC(38,10): print 0 as "0", not "0E-10"
+        return None if value is None else format(value.normalize(), "f")
 
 
 class SchemaResponse(BaseModel):
@@ -311,7 +317,16 @@ def _fields_for(columns: list[NewColumn], taken: set[str]) -> list[tuple[NewColu
         name = slug_field_name(col.source_column, taken, position)
         taken.add(name)
         dtype, precision, scale = infer_type(col.sample_values)
-        out.append((col, SchemaFieldInput(field_name=name, data_type=dtype, precision=precision, scale=scale)))
+        new_field = SchemaFieldInput(field_name=name, data_type=dtype, precision=precision, scale=scale)
+        suggestion = suggest_rules(
+            FieldRuleState(field_name=name, data_type=dtype, precision=precision),
+            {},
+        )
+        if suggestion:
+            for key in ("min_value", "precision", "scale"):
+                if key in suggestion.changes:
+                    setattr(new_field, key, Decimal(str(suggestion.changes[key])) if key == "min_value" else suggestion.changes[key])
+        out.append((col, new_field))
     return out
 
 
@@ -363,3 +378,124 @@ async def schema_from_file(
         current_user,
         db,
     )
+
+
+class SuggestRulesRequest(BaseModel):
+    field_names: list[str] = Field(min_length=1, max_length=200)
+
+
+class RuleSuggestionOut(BaseModel):
+    field_name: str
+    changes: dict[str, Any]
+    reasons: list[str]
+
+
+class RuleChange(BaseModel):
+    field_name: str
+    min_value: Decimal | None = None
+    precision: int | None = Field(default=None, ge=1, le=38)
+    scale: int | None = Field(default=None, ge=0, le=18)
+    references_schema: str | None = Field(default=None, max_length=100)
+    references_field: str | None = Field(default=None, max_length=100)
+
+
+class ApplyRulesRequest(BaseModel):
+    rules: list[RuleChange] = Field(min_length=1, max_length=200)
+
+
+async def _tenant_schemas(db: AsyncSession, tenant_id: str) -> list[SchemaDefinition]:
+    res = await db.execute(
+        select(SchemaDefinition)
+        .options(selectinload(SchemaDefinition.fields))
+        .where(SchemaDefinition.tenant_id == uuid.UUID(tenant_id))
+    )
+    return list(res.scalars().all())
+
+
+@router.post("/{schema_id}/suggest-rules", response_model=list[RuleSuggestionOut])
+async def suggest_field_rules(
+    schema_id: str,
+    req: SuggestRulesRequest,
+    current_user: TokenData = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Validation rules the named fields are missing (non-negative, money scale, reference), by field name and type."""
+    schemas = await _tenant_schemas(db, current_user.tenant_id)
+    target = next((s for s in schemas if str(s.id) == schema_id), None)
+    if target is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Schema definition not found.")
+    other_keys = {
+        f.field_name: (s.name, f.field_name)
+        for s in schemas
+        if s.id != target.id
+        for f in s.fields
+        if f.is_key
+    }
+    wanted = set(req.field_names)
+    out: list[RuleSuggestionOut] = []
+    for f in target.fields:
+        if f.field_name not in wanted:
+            continue
+        suggestion = suggest_rules(
+            FieldRuleState(
+                field_name=f.field_name,
+                data_type=f.data_type,
+                is_key=f.is_key,
+                min_value=None if f.min_value is None else str(f.min_value),
+                precision=f.precision,
+                scale=f.scale,
+                references_schema=f.references_schema,
+            ),
+            other_keys,
+        )
+        if suggestion:
+            out.append(
+                RuleSuggestionOut(field_name=f.field_name, changes=suggestion.changes, reasons=suggestion.reasons)
+            )
+    return out
+
+
+@router.post("/{schema_id}/apply-rules")
+async def apply_field_rules(
+    schema_id: str,
+    req: ApplyRulesRequest,
+    current_user: TokenData = Depends(require_roles("ADMIN")),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Set the accepted rules on existing fields. Only the rules sent are changed; nothing is removed."""
+    schemas = await _tenant_schemas(db, current_user.tenant_id)
+    target = next((s for s in schemas if str(s.id) == schema_id), None)
+    if target is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Schema definition not found.")
+    fields = {f.field_name: f for f in target.fields}
+    by_name = {s.name: s for s in schemas}
+    applied = 0
+    for rule in req.rules:
+        field = fields.get(rule.field_name)
+        if field is None:
+            raise HTTPException(status_code=422, detail=f"Unknown field '{rule.field_name}'.")
+        if (rule.references_schema is None) != (rule.references_field is None):
+            raise HTTPException(status_code=422, detail=f"'{rule.field_name}': references go together.")
+        if rule.references_schema is not None:
+            ref = by_name.get(rule.references_schema)
+            if ref is None or rule.references_field not in {f.field_name for f in ref.fields}:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"'{rule.field_name}': {rule.references_schema}.{rule.references_field} does not exist.",
+                )
+            field.references_schema, field.references_field = rule.references_schema, rule.references_field
+        if rule.min_value is not None:
+            if field.data_type not in {"NUMERIC", "INTEGER"}:
+                raise HTTPException(status_code=422, detail=f"'{rule.field_name}': min_value needs a number field.")
+            field.min_value = rule.min_value
+        if rule.scale is not None or rule.precision is not None:
+            if field.data_type != "NUMERIC":
+                raise HTTPException(status_code=422, detail=f"'{rule.field_name}': precision/scale need a NUMERIC field.")
+            precision = rule.precision or field.precision or 18
+            scale = rule.scale if rule.scale is not None else field.scale
+            if scale is not None and scale > precision:
+                raise HTTPException(status_code=422, detail=f"'{rule.field_name}': scale exceeds precision.")
+            field.precision, field.scale = precision, scale
+        applied += 1
+    await db.commit()
+    return {"applied": applied}

@@ -1,6 +1,6 @@
 'use client';
 
-import React from 'react';
+import React, { useState } from 'react';
 import Link from 'next/link';
 import type { ApprovalResult } from '@/lib/api';
 
@@ -13,6 +13,7 @@ function RollbackPanel({
   onRollback: () => void;
   message: string | null;
 }) {
+  const [confirming, setConfirming] = useState(false);
   return (
     <div className="p-4 bg-white border border-gray-200 rounded-xl text-xs text-gray-600 space-y-2">
       {message && <div className="text-emerald-800">{message}</div>}
@@ -22,14 +23,33 @@ function RollbackPanel({
             Roll back removes the records this import created and restores any earlier versions it replaced.
             Administrators only.
           </div>
-          <button
-            onClick={() => {
-              if (window.confirm('Roll back this import? Records it created will be removed.')) onRollback();
-            }}
-            className="px-3 py-1.5 border border-red-300 text-red-700 rounded-lg font-semibold hover:bg-red-50"
-          >
-            Roll back this import
-          </button>
+          {confirming ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-red-800">Roll back this import? Records it created will be removed.</span>
+              <button
+                onClick={() => {
+                  setConfirming(false);
+                  onRollback();
+                }}
+                className="px-3 py-1.5 bg-red-600 text-white rounded-lg font-semibold"
+              >
+                Yes, roll back
+              </button>
+              <button
+                onClick={() => setConfirming(false)}
+                className="px-3 py-1.5 border border-gray-300 text-gray-700 rounded-lg font-semibold"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <button
+              onClick={() => setConfirming(true)}
+              className="px-3 py-1.5 border border-red-300 text-red-700 rounded-lg font-semibold hover:bg-red-50"
+            >
+              Roll back this import
+            </button>
+          )}
         </>
       )}
     </div>

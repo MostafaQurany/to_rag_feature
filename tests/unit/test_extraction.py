@@ -267,3 +267,19 @@ def test_ai_fills_only_unmatched_columns_with_real_unused_fields():
     assert by["Principal EGP"].target_field is None  # duplicate target rejected
     assert by["Tenor Months"].target_field is None  # invented field rejected
     assert by["Notes"].target_field is None
+
+
+def test_rule_suggestions_from_field_names_never_override_existing_rules():
+    from src.schemas.rules import FieldRuleState, suggest_rules
+
+    others = {"customer_id": ("Customer", "customer_id")}
+    months = suggest_rules(FieldRuleState("duration_months", "INTEGER"), others)
+    assert months and months.changes == {"min_value": "0"}
+    money = suggest_rules(FieldRuleState("finance_amount", "NUMERIC"), others)
+    assert money and money.changes == {"min_value": "0", "precision": 18, "scale": 2}
+    ref = suggest_rules(FieldRuleState("customer_id", "STRING"), others)
+    assert ref and ref.changes == {"references_schema": "Customer", "references_field": "customer_id"}
+    # already has its own rules -> nothing proposed; text fields get no numeric rules; keys are not references
+    assert suggest_rules(FieldRuleState("finance_amount", "NUMERIC", min_value="-5", precision=12, scale=3), {}) is None
+    assert suggest_rules(FieldRuleState("amount_note", "STRING"), {}) is None
+    assert suggest_rules(FieldRuleState("customer_id", "STRING", is_key=True), others) is None

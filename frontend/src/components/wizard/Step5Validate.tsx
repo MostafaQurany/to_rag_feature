@@ -34,6 +34,8 @@ export default function Step5Validate({
   const [draft, setDraft] = useState('');
   const [cellError, setCellError] = useState<string | null>(null);
   const [filter, setFilter] = useState<'ALL' | 'PROBLEMS'>('PROBLEMS');
+  const [reasonFor, setReasonFor] = useState<{ id: string; excluding: boolean } | null>(null);
+  const [reason, setReason] = useState('');
 
   if (records.length === 0) return <p className="text-sm text-gray-500">No staged records.</p>;
 
@@ -123,16 +125,9 @@ export default function Step5Validate({
                           {rec.validation_status === 'CRITICAL_ERROR' ? 'BLOCKING' : rec.validation_status}
                         </span>
                         <button
-                          onClick={async () => {
-                            const excluding = rec.validation_status !== 'EXCLUDED';
-                            const reason = window.prompt(
-                              excluding
-                                ? 'Why is this row left out of the import? (recorded in the audit trail)'
-                                : 'Why is this row being restored?',
-                            );
-                            if (!reason || reason.trim().length < 3) return;
-                            const err = await onExclude(rec.id, excluding, reason.trim());
-                            setCellError(err);
+                          onClick={() => {
+                            setReason('');
+                            setReasonFor(reasonFor?.id === rec.id ? null : { id: rec.id, excluding: rec.validation_status !== 'EXCLUDED' });
                           }}
                           className="ml-2 text-[11px] text-blue-700 hover:underline"
                         >
@@ -172,6 +167,50 @@ export default function Step5Validate({
                         );
                       })}
                     </tr>
+                    {reasonFor?.id === rec.id && (
+                      <tr className="bg-blue-50/60">
+                        <td />
+                        <td colSpan={fields.length + 1} className="px-3 py-2">
+                          <form
+                            className="flex flex-wrap items-center gap-2"
+                            onSubmit={async (e) => {
+                              e.preventDefault();
+                              if (reason.trim().length < 3) return;
+                              const err = await onExclude(rec.id, reasonFor.excluding, reason.trim());
+                              setCellError(err);
+                              if (!err) setReasonFor(null);
+                            }}
+                          >
+                            <label className="text-[11px] text-gray-700">
+                              {reasonFor.excluding
+                                ? 'Why is this row left out of the import? (recorded in the audit trail)'
+                                : 'Why is this row being restored?'}
+                              <input
+                                autoFocus
+                                value={reason}
+                                onChange={(e) => setReason(e.target.value)}
+                                placeholder="at least 3 characters"
+                                className="ml-2 w-72 px-2 py-1 border border-blue-400 rounded text-xs"
+                              />
+                            </label>
+                            <button
+                              type="submit"
+                              disabled={reason.trim().length < 3}
+                              className="px-3 py-1 rounded bg-blue-600 text-white text-xs font-semibold disabled:opacity-40"
+                            >
+                              {reasonFor.excluding ? 'Exclude row' : 'Restore row'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setReasonFor(null)}
+                              className="px-3 py-1 rounded border border-gray-300 text-xs text-gray-700"
+                            >
+                              Cancel
+                            </button>
+                          </form>
+                        </td>
+                      </tr>
+                    )}
                     {(rec.validation_errors ?? []).length > 0 && (
                       <tr className="bg-gray-50/60">
                         <td />

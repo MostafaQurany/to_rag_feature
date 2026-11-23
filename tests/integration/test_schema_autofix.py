@@ -94,3 +94,67 @@ async def test_wrongly_added_file_can_be_removed_before_processing() -> None:
         assert after["files"] == []
         again = await client.delete(f"/api/v1/projects/jobs/{job['id']}/files/{up.json()['id']}", headers=h)
         assert again.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_suggest_and_apply_rules_then_validation_uses_them() -> None:
+    from src.validation.deterministic import deterministic_validator  # noqa: F401  (rules are enforced there)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        h = await _register(client)
+        await client.post(
+            "/api/v1/schemas",
+            json={
+                "name": "Customer",
+                "fields": [{"field_name": "customer_id", "data_type": "STRING", "is_key": True, "is_required": True}],
+            },
+            headers=h,
+        )
+        loan = (
+            await client.post(
+                "/api/v1/schemas",
+                json={
+                    "name": "Loan",
+                    "fields": [
+                        {"field_name": "loan_id", "data_type": "STRING"},
+                        {"field_name": "customer_id", "data_type": "STRING"},
+                        {"field_name": "finance_amount", "data_type": "NUMERIC"},
+                        {"field_name": "duration_months", "data_type": "INTEGER"},
+                    ],
+                },
+                headers=h,
+            )
+        ).json()
+        sug = await client.post(
+            f"/api/v1/schemas/{loan['id']}/suggest-rules",
+            json={"field_names": ["loan_id", "customer_id", "finance_amount", "duration_months"]},
+            headers=h,
+        )
+        assert sug.status_code == 200, sug.text
+        by = {s["field_name"]: s for s in sug.json()}
+        assert set(by) == {"customer_id", "finance_amount", "duration_months"}
+        assert by["customer_id"]["changes"]["references_schema"] == "Customer"
+        assert by["duration_months"]["changes"] == {"min_value": "0"}
+
+        rules = [{"field_name": n, **s["changes"]} for n, s in by.items()]
+        applied = await client.post(f"/api/v1/schemas/{loan['id']}/apply-rules", json={"rules": rules}, headers=h)
+        assert applied.status_code == 200 and applied.json()["applied"] == 3, applied.text
+        fields = {
+            f["field_name"]: f
+            for s in (await client.get("/api/v1/schemas", headers=h)).json()
+            if s["id"] == loan["id"]
+            for f in s["fields"]
+        }
+        assert fields["finance_amount"]["scale"] == 2 and fields["finance_amount"]["min_value"] == "0"
+        assert fields["customer_id"]["references_schema"] == "Customer"
+        # nothing left to suggest once applied
+        again = await client.post(
+            f"/api/v1/schemas/{loan['id']}/suggest-rules", json={"field_names": list(fields)}, headers=h
+        )
+        assert again.json() == []
+        bad = await client.post(
+            f"/api/v1/schemas/{loan['id']}/apply-rules",
+            json={"rules": [{"field_name": "loan_id", "min_value": "0"}]},
+            headers=h,
+        )
+        assert bad.status_code == 422  # min_value on a text field

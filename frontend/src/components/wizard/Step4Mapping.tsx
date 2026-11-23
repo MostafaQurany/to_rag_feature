@@ -1,7 +1,7 @@
 'use client';
 
 import React from 'react';
-import type { SchemaField, SchemaInfo } from '@/lib/api';
+import type { RuleSuggestion, SchemaField, SchemaInfo } from '@/lib/api';
 
 
 
@@ -20,6 +20,9 @@ export default function Step4Mapping({
   targetFields,
   ambiguous,
   resolved,
+  ruleSuggestions,
+  acceptedRules,
+  onToggleRule,
 }: {
   schemas: SchemaInfo[];
   schemaId: string;
@@ -32,6 +35,9 @@ export default function Step4Mapping({
   targetFields: SchemaField[];
   ambiguous: Record<string, string[]>;
   resolved: Set<string>;
+  ruleSuggestions: RuleSuggestion[];
+  acceptedRules: Set<string>;
+  onToggleRule: (field: string) => void;
 }) {
   const pending = Object.keys(ambiguous).filter((h) => !resolved.has(h));
   return (
@@ -62,6 +68,27 @@ export default function Step4Mapping({
         <p role="alert" className="p-3 bg-amber-50 border border-amber-200 text-amber-900 rounded-lg text-xs">
           Required fields not mapped yet: <b>{unmappedRequired.join(', ')}</b>
         </p>
+      )}
+
+      {ruleSuggestions.length > 0 && (
+        <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg text-xs space-y-2">
+          <div className="font-semibold text-blue-900">
+            Suggested validation rules (from field names and types). Untick any you do not want.
+          </div>
+          {ruleSuggestions.map((r) => (
+            <label key={r.field_name} className="flex items-start gap-2 text-gray-800">
+              <input
+                type="checkbox"
+                checked={acceptedRules.has(r.field_name)}
+                onChange={() => onToggleRule(r.field_name)}
+                className="mt-0.5"
+              />
+              <span>
+                <b>{r.field_name}</b>: {r.reasons.join('; ')}
+              </span>
+            </label>
+          ))}
+        </div>
       )}
 
       <div className="bg-white border border-gray-200 rounded-xl overflow-hidden">

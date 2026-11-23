@@ -50,6 +50,7 @@ export default function KnowledgePage() {
   const [files, setFiles] = useState<KnowledgeFile[]>([]);
   const [docBusy, setDocBusy] = useState(false);
   const [docError, setDocError] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
 
   const refreshFiles = async () => {
     try {
@@ -199,17 +200,32 @@ export default function KnowledgePage() {
                       </button>
                     )}
                     {isAdmin && (
-                      <button
-                        disabled={docBusy}
-                        onClick={() => {
-                          if (window.confirm(`Delete ${f.file_name} and its search index?`)) {
-                            void docAction(() => deleteKnowledgeFile(f.id));
-                          }
-                        }}
-                        className="text-red-700 hover:underline disabled:opacity-40"
-                      >
-                        delete
-                      </button>
+                      confirmDelete === f.id ? (
+                        <span className="flex gap-2">
+                          <button
+                            disabled={docBusy}
+                            onClick={() => {
+                              setConfirmDelete(null);
+                              void docAction(() => deleteKnowledgeFile(f.id));
+                            }}
+                            className="text-red-700 font-semibold hover:underline disabled:opacity-40"
+                          >
+                            confirm delete
+                          </button>
+                          <button onClick={() => setConfirmDelete(null)} className="text-gray-600 hover:underline">
+                            cancel
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          disabled={docBusy}
+                          onClick={() => setConfirmDelete(f.id)}
+                          title="Deletes the file and its search index"
+                          className="text-red-700 hover:underline disabled:opacity-40"
+                        >
+                          delete
+                        </button>
+                      )
                     )}
                   </span>
                 </li>

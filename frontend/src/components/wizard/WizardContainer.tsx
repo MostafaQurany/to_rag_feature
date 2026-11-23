@@ -16,8 +16,11 @@ import {
   rollbackJob,
   suggestMapping,
   deleteKnowledgeFile,
+  applyRules,
   extendSchema,
   removeJobFile,
+  suggestRules,
+  type RuleSuggestion,
   schemaFromFile,
   suggestSchema,
   type NewColumn,
@@ -83,6 +86,8 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
   const [error, setError] = useState<string | null>(null);
   const [indexedDocs, setIndexedDocs] = useState<KnowledgeFile[]>([]);
   const [extraJobs, setExtraJobs] = useState<{ id: string; title: string }[]>([]);
+  const [ruleSuggestions, setRuleSuggestions] = useState<RuleSuggestion[]>([]);
+  const [acceptedRules, setAcceptedRules] = useState<Set<string>>(new Set());
 
   const [title, setTitle] = useState('');
   const [importMode, setImportMode] = useState<'DELTA' | 'FULL_SNAPSHOT'>('DELTA');
@@ -180,8 +185,21 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
       setConfidence(conf);
       setAmbiguous(amb);
       setResolved(new Set());
+      // rules the matched fields are missing (admins can apply them)
+      const matched = Object.values(next).filter((v) => v !== NEW_FIELD);
+      if (isAdmin && matched.length) {
+        try {
+          const found = await suggestRules(schema, matched);
+          setRuleSuggestions(found);
+          setAcceptedRules(new Set(found.map((r) => r.field_name)));
+        } catch {
+          setRuleSuggestions([]);
+        }
+      } else {
+        setRuleSuggestions([]);
+      }
     },
-    [],
+    [isAdmin],
   );
 
   const currentSheet = useMemo(
@@ -256,6 +274,8 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
           setMapping(finalMapping);
           setSchemas(await listSchemas());
         }
+        const chosenRules = ruleSuggestions.filter((r) => acceptedRules.has(r.field_name));
+        if (chosenRules.length) await applyRules(schemaId, chosenRules);
         await processJob(job.id, { schema_id: schemaId, mapping: finalMapping, sheet_name: currentSheet.sheet_name });
         let status = 'QUEUED';
         for (let i = 0; i < POLL_MAX; i++) {
@@ -482,6 +502,16 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
               }}
               unmappedRequired={unmappedRequired}
               targetFields={currentSchema?.fields ?? []}
+              ruleSuggestions={ruleSuggestions}
+              acceptedRules={acceptedRules}
+              onToggleRule={(f) =>
+                setAcceptedRules((prev) => {
+                  const copy = new Set(prev);
+                  if (copy.has(f)) copy.delete(f);
+                  else copy.add(f);
+                  return copy;
+                })
+              }
             />
           )}
           {step === 5 && <Step5Validate records={records} onCellEdit={onCellEdit} onExclude={onExclude} quality={job?.quality ?? null} />}
