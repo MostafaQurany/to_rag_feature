@@ -192,3 +192,66 @@ async def test_pipeline_flags_duplicates_in_sql_and_reports_progress() -> None:
         assert any(e["error_type"] == "POTENTIAL_DUPLICATE" and "row 3" in e["message"] for e in maybe["validation_errors"])
         assert rows[2]["validation_status"] == rows[3]["validation_status"] == "VALID"  # first occurrences stay clean
         assert done["quality"]["total"] == 5 and done["quality"]["critical"] == 1
+
+
+@pytest.mark.asyncio
+async def test_duplicate_groups_are_reported_and_resolved_in_bulk() -> None:
+    import asyncio
+    import io
+
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Loans"
+    ws.append(["contract_number", "customer_name", "finance_amount", "currency"])
+    ws.append(["LN-1", "Ahmed", "1000", "EGP"])  # 2
+    ws.append(["LN-1", "Ahmed", "1000", "EGP"])  # 3  exact copy of 2
+    ws.append(["LN-1", "Ahmed", "7777", "EGP"])  # 4  same key, different amount
+    ws.append(["LN-2", "Sara", "2000", "EGP"])  # 5
+    ws.append(["LN-2", "Sara", "2000", "EGP"])  # 6  exact copy of 5
+    ws.append(["LN-3", "Mona", "3000", "EGP"])  # 7
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        t = await _register(client)
+        h = _auth(t)
+        loan = next(s for s in (await client.get("/api/v1/schemas", headers=h)).json() if s["name"] == "LoanContract")
+        job = (await client.post("/api/v1/projects/jobs", json={"title": "d", "import_mode": "DELTA"}, headers=h)).json()
+        await client.post(
+            f"/api/v1/projects/jobs/{job['id']}/upload",
+            files={"file": ("d.xlsx", buf.getvalue(), "application/octet-stream")},
+            headers=h,
+        )
+        mapping = {c: c for c in ("contract_number", "customer_name", "finance_amount", "currency")}
+        await client.post(
+            f"/api/v1/projects/jobs/{job['id']}/process",
+            json={"schema_id": loan["id"], "mapping": mapping, "sheet_name": "Loans"},
+            headers=h,
+        )
+        for _ in range(100):
+            if (await client.get(f"/api/v1/projects/jobs/{job['id']}", headers=h)).json()["status"] in ("STAGING", "FAILED"):
+                break
+            await asyncio.sleep(0.2)
+        base = f"/api/v1/staging/{job['id']}"
+
+        rep = await _get(client, t, f"{base}/duplicates")
+        assert (rep["groups"], rep["extra_rows"], rep["identical_groups"], rep["conflicting_groups"]) == (2, 3, 1, 1)
+        assert "exact copies" in rep["suggestion"]
+
+        # safe pass: only groups whose copies are all equal (LN-2); the conflicting LN-1 group is left for a human
+        safe = await client.post(f"{base}/resolve-duplicates", json={"keep": "first", "scope": "identical", "reason": "exact copies"}, headers=h)
+        assert safe.json() == {"affected": 1}
+        s = await _get(client, t, f"{base}/summary")
+        assert s["excluded"] == 1
+        assert (await _get(client, t, f"{base}/duplicates"))["groups"] == 1
+
+        # the human decides the latest LN-1 row is right: earlier ones go, the kept row becomes clean
+        allr = await client.post(f"{base}/resolve-duplicates", json={"keep": "last", "scope": "all", "reason": "latest is correct"}, headers=h)
+        assert allr.json() == {"affected": 2}
+        rows = {r["row_index"]: r for r in (await _get(client, t, f"{base}/records?limit=200"))["items"]}
+        assert rows[2]["validation_status"] == rows[3]["validation_status"] == "EXCLUDED"
+        assert rows[4]["validation_status"] == "VALID" and not rows[4]["validation_errors"]
+        assert (await _get(client, t, f"{base}/duplicates"))["groups"] == 0
+        assert (await _get(client, t, f"{base}/summary"))["critical"] == 0

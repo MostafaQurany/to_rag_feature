@@ -89,6 +89,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
   const [error, setError] = useState<string | null>(null);
   const [indexedDocs, setIndexedDocs] = useState<KnowledgeFile[]>([]);
   const [extraJobs, setExtraJobs] = useState<{ id: string; title: string }[]>([]);
+  const [commitNote, setCommitNote] = useState<string | null>(null);
   const [schemaNotice, setSchemaNotice] = useState<string | null>(null);
   const [refs, setRefs] = useState<Record<string, { schema: string; field: string }>>({});
   const [policyRules, setPolicyRules] = useState<PolicyRule[]>([]);
@@ -339,7 +340,32 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
       } else if (step === 7) {
         if (!job) return;
         try {
-          const res = await approveJob(job.id, confirmDeletions);
+          let res = await approveJob(job.id, confirmDeletions);
+          if (res.status === 'COMMITTING') {
+            // large import: written in the background; follow it until it finishes
+            for (;;) {
+              await new Promise((r) => setTimeout(r, 2000));
+              const j = await refreshJob(job.id);
+              const done = j.commit_progress?.created ?? 0;
+              setCommitNote(`Committing… ${(done + (j.commit_progress?.updated ?? 0) + (j.commit_progress?.unchanged ?? 0)).toLocaleString()} of ${(j.commit_included ?? 0).toLocaleString()} rows`);
+              if (j.status === 'COMMITTED' && j.commit) {
+                res = {
+                  ...res,
+                  status: 'COMMITTED',
+                  created: j.commit.created,
+                  updated: j.commit.updated,
+                  unchanged: j.commit.unchanged,
+                  retired: j.commit.retired,
+                  warning_records: j.commit.warning_records,
+                  committed_entities_count: j.commit.created + j.commit.updated,
+                  message: `Committed ${j.commit.created} new and ${j.commit.updated} updated records (${j.commit.unchanged} unchanged, ${j.commit.retired} retired).`,
+                };
+                break;
+              }
+              if (j.status === 'COMMITTING' && j.error_message) throw new ApiError(0, j.error_message);
+            }
+            setCommitNote(null);
+          }
           setApproval(res);
           await refreshJob(job.id);
           goto(8);
@@ -487,6 +513,9 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
             <p className="text-xs text-gray-500">{WIZARD_STEPS[step - 1].description}</p>
           </div>
 
+          {commitNote && (
+            <p className="mb-4 p-3 bg-blue-50 border border-blue-200 text-blue-900 rounded-lg text-xs">{commitNote}</p>
+          )}
           {error && (
             <div role="alert" className="mb-4 p-3 bg-red-50 border border-red-200 text-red-800 rounded-lg text-xs">
               {error}

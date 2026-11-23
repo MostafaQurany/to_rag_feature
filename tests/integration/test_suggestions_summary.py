@@ -128,3 +128,34 @@ async def test_summary_covers_each_published_document_and_each_spreadsheet() -> 
 
     async with tenant_context(str(uuid.uuid4())) as db:  # a tenant with nothing
         assert await summarize_documents(db, str(uuid.uuid4()), arabic=True, llm=llm) is None
+
+
+@pytest.mark.asyncio
+async def test_identifier_questions_are_answered_from_committed_records_without_a_model() -> None:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        h, tenant_id = await _register(client)
+        schema = (
+            await client.post(
+                "/api/v1/schemas",
+                json={
+                    "name": "Loan",
+                    "fields": [
+                        {"field_name": "loan_id", "data_type": "STRING", "is_key": True, "is_required": True},
+                        {"field_name": "amount", "data_type": "NUMERIC", "precision": 18, "scale": 2},
+                    ],
+                },
+                headers=h,
+            )
+        ).json()
+        await _add_loans(tenant_id, schema["id"])
+        res = await client.post("/api/v1/knowledge/query", json={"query": "ما بيانات loan_id LN-002؟"}, headers=h)
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["method"] == "entity_lookup" and body["is_grounded"] is True
+        assert "loan_id: LN-002" in body["answer"] and "amount: 250.00" in body["answer"]
+        assert "LN-001" not in body["answer"]  # only the record that holds the identifier
+        assert body["citations"] == [{"file_name": "loans.xlsx", "sheet": "S", "row": 3}]
+
+        other, _ = await _register(client)  # another company never sees it
+        miss = await client.post("/api/v1/knowledge/query", json={"query": "ما بيانات loan_id LN-002؟"}, headers=other)
+        assert miss.json()["method"] != "entity_lookup"

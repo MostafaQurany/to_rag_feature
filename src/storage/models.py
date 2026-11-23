@@ -173,6 +173,8 @@ class StagingRecord(Base):
         # filtered, keyset-paginated review lists and per-status counts stay index-only at millions of rows
         Index("idx_staging_job_status_row", "tenant_id", "import_job_id", "validation_status", "row_index"),
         Index("idx_staging_job_row", "tenant_id", "import_job_id", "row_index"),
+        # commit and full-snapshot matching look staged rows up by business key
+        Index("idx_staging_job_keyhash", "tenant_id", "import_job_id", "business_key_hash"),
     )
 
 
@@ -188,6 +190,10 @@ class Entity(Base):
     provenance_summary: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     version: Mapped[int] = mapped_column(Integer, default=1)
     is_current: Mapped[bool] = mapped_column(Boolean, default=True)
+    # which import created this version / made an older one non-current / retired it (set-based rollback)
+    import_job_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    superseded_by_job_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    retired_by_job_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -223,6 +229,8 @@ class EntityCorrection(Base):
     __table_args__ = (
         Index("idx_corrections_tenant", "tenant_id"),
         Index("idx_corrections_staging", "staging_record_id"),
+        # the foreign key entities.id <- entity_id is checked per deleted entity: without this a rollback is O(n*m)
+        Index("idx_corrections_entity", "entity_id"),
     )
 
 

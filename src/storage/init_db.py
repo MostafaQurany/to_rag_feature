@@ -72,6 +72,9 @@ async def init_database() -> None:
             "ALTER TABLE schema_fields ADD COLUMN IF NOT EXISTS rule_sources JSONB;",
             "ALTER TABLE staging_records ADD COLUMN IF NOT EXISTS business_key_hash VARCHAR(64);",
             "ALTER TABLE staging_records ADD COLUMN IF NOT EXISTS fingerprint_hash VARCHAR(32);",
+            "ALTER TABLE entities ADD COLUMN IF NOT EXISTS import_job_id UUID;",
+            "ALTER TABLE entities ADD COLUMN IF NOT EXISTS superseded_by_job_id UUID;",
+            "ALTER TABLE entities ADD COLUMN IF NOT EXISTS retired_by_job_id UUID;",
         ):
             await conn.execute(text(ddl))
         for ddl in (
@@ -80,8 +83,24 @@ async def init_database() -> None:
             "CREATE INDEX IF NOT EXISTS idx_staging_job_row "
             "ON staging_records (tenant_id, import_job_id, row_index);",
             "CREATE INDEX IF NOT EXISTS idx_corrections_staging ON entity_corrections (staging_record_id);",
+            "CREATE INDEX IF NOT EXISTS idx_corrections_entity ON entity_corrections (entity_id);",
             # superseded by the (tenant, job, status, row) index; one fewer index to maintain per inserted row
             "DROP INDEX IF EXISTS idx_staging_status;",
+            "CREATE INDEX IF NOT EXISTS idx_staging_job_keyhash "
+            "ON staging_records (tenant_id, import_job_id, business_key_hash);",
+            "CREATE INDEX IF NOT EXISTS idx_entities_import_job ON entities (import_job_id) "
+            "WHERE import_job_id IS NOT NULL;",
+            "CREATE INDEX IF NOT EXISTS idx_entities_superseded_job ON entities (superseded_by_job_id) "
+            "WHERE superseded_by_job_id IS NOT NULL;",
+            "CREATE INDEX IF NOT EXISTS idx_entities_retired_job ON entities (retired_by_job_id) "
+            "WHERE retired_by_job_id IS NOT NULL;",
+            # identifier lookups over committed rows without embedding every row
+            "DROP INDEX IF EXISTS idx_entities_fts;",
+            "CREATE INDEX IF NOT EXISTS idx_entities_attrs ON entities USING GIN (attributes jsonb_path_ops);",
+            "CREATE INDEX IF NOT EXISTS idx_chunks_entity ON document_chunks ((provenance->>'entity_id'));",
+            # entities committed before these columns existed keep their link through the provenance
+            "UPDATE entities SET import_job_id = (provenance_summary->>'import_job_id')::uuid "
+            "WHERE import_job_id IS NULL AND provenance_summary->>'import_job_id' IS NOT NULL;",
         ):
             await conn.execute(text(ddl))
         await conn.execute(text(

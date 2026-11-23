@@ -14,6 +14,7 @@ from src.core.database import get_db_session
 from src.core.security import TokenData, get_current_user, require_roles
 from src.knowledge.chunker import chunker
 from src.knowledge.embeddings import EmbeddingDimensionError
+from src.knowledge.entity_lookup import lookup_entities
 from src.knowledge.hybrid_retriever import retriever
 from src.knowledge.indexing import insert_chunks
 from src.knowledge.structured_query import is_arabic, looks_analytical, try_structured_answer
@@ -126,6 +127,16 @@ async def query_knowledge_base(
             is_grounded=True,
             method="structured_sql",
             note=exact.note,
+        )
+    record = await lookup_entities(db, current_user.tenant_id, req.query, arabic=is_arabic(req.query))
+    if record is not None:
+        return CitedAnswer(
+            query=req.query,
+            answer=record.answer,
+            citations=record.citations,
+            is_grounded=True,
+            method="entity_lookup",
+            note=record.note,
         )
     try:
         chunks = await retriever.search(

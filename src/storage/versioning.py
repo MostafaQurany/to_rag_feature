@@ -1,6 +1,6 @@
-"""Entity versioning for full-snapshot and delta imports.
+"""Entity versioning for full-snapshot and delta imports, done in set-based SQL.
 
-Rules:
+Rules (unchanged from the in-memory version this replaces):
 * Records with a business key (schema fields flagged ``is_key``) are matched against the
   current entity of the same key. Unchanged rows create nothing; changed rows supersede the
   current version (``is_current`` -> False) and insert ``version + 1``.
@@ -8,16 +8,24 @@ Rules:
 * DELTA never touches entities missing from the file.
 * FULL_SNAPSHOT reports current entities that are missing from the file. They are only
   retired (soft, ``is_current = False``, row kept) when the reviewer explicitly confirms.
+
+How it scales: nothing is loaded into Python. Each window of staged rows (by ``row_index``) is
+applied with one statement that compares it with the current entities and writes the new versions,
+and every window is its own transaction. The entities themselves carry ``import_job_id`` /
+``superseded_by_job_id`` / ``retired_by_job_id``, so a rollback is one UPDATE/DELETE by job id, not a
+list of a million ids. Re-running a window is harmless: rows already written compare equal to their
+staged values and count as unchanged, which is also what makes an interrupted commit resumable.
 """
 
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
-from sqlalchemy import select
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.storage.models import Entity, EntityCorrection, ImportJob, StagingRecord
-from src.validation.dedup import entity_deduplicator
+from src.storage.models import ImportJob
+
+COMMIT_WINDOW = 20_000  # staged rows applied per transaction
 
 
 class DuplicateKeyError(ValueError):
@@ -42,144 +50,158 @@ class CommitStats:
     unchanged: int = 0
     retired: int = 0
     missing_from_snapshot: int = 0
-    entity_ids: list[uuid.UUID] = field(default_factory=list)  # created by this commit
-    superseded_ids: list[uuid.UUID] = field(default_factory=list)  # older versions made non-current
-    retired_ids: list[uuid.UUID] = field(default_factory=list)  # retired by a full snapshot
 
     @property
     def written(self) -> int:
         return self.created + self.updated
 
 
-def _same_attributes(old: dict[str, object], new: dict[str, object]) -> bool:
-    keys = set(old) | set(new)
-    return all(str(old.get(k)) == str(new.get(k)) for k in keys)
+_NOT_EXCLUDED = "s.validation_status <> 'EXCLUDED'"
 
 
-async def commit_records(
+async def check_duplicate_keys(db: AsyncSession, tenant_id: uuid.UUID, job_id: uuid.UUID) -> None:
+    """Refuse to commit when two included rows share a business key (a reviewer edit can cause this)."""
+    row = (
+        await db.execute(
+            text(
+                f"""
+                SELECT min(s.row_index), max(s.row_index) FROM staging_records s
+                WHERE s.tenant_id = :t AND s.import_job_id = :j AND {_NOT_EXCLUDED}
+                  AND s.business_key_hash IS NOT NULL
+                GROUP BY s.business_key_hash HAVING count(*) > 1 ORDER BY min(s.row_index) LIMIT 1
+                """
+            ),
+            {"t": tenant_id, "j": job_id},
+        )
+    ).first()
+    if row is not None:
+        raise DuplicateKeyError(f"Rows {row[0]} and {row[1]} share the same business key.")
+
+
+async def count_missing_from_snapshot(
+    db: AsyncSession, tenant_id: uuid.UUID, job_id: uuid.UUID, schema_id: uuid.UUID
+) -> int:
+    """Current entities of this schema whose key does not appear among the job's included rows."""
+    return int(
+        (
+            await db.execute(
+                text(
+                    f"""
+                    SELECT count(*) FROM entities e
+                    WHERE e.tenant_id = :t AND e.schema_id = :sid AND e.is_current
+                      AND e.external_key IS NOT NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM staging_records s
+                          WHERE s.tenant_id = :t AND s.import_job_id = :j AND {_NOT_EXCLUDED}
+                            AND s.business_key_hash = e.external_key)
+                    """
+                ),
+                {"t": tenant_id, "j": job_id, "sid": schema_id},
+            )
+        ).scalar_one()
+    )
+
+
+async def retire_missing(
+    db: AsyncSession, tenant_id: uuid.UUID, job_id: uuid.UUID, schema_id: uuid.UUID
+) -> int:
+    result = await db.execute(
+        text(
+            f"""
+            UPDATE entities e SET is_current = false, retired_by_job_id = :j, updated_at = now()
+            WHERE e.tenant_id = :t AND e.schema_id = :sid AND e.is_current AND e.external_key IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM staging_records s
+                  WHERE s.tenant_id = :t AND s.import_job_id = :j AND {_NOT_EXCLUDED}
+                    AND s.business_key_hash = e.external_key)
+            """
+        ),
+        {"t": tenant_id, "j": job_id, "sid": schema_id},
+    )
+    return int(result.rowcount or 0)  # type: ignore[attr-defined]
+
+
+# Keyed rows of one window: new key -> version 1; changed values -> new version, old one superseded;
+# identical values -> nothing. The comparison ignores nulls on both sides, like the previous in-memory
+# check (a field added to the schema later is null in old rows and must not count as a change).
+_KEYED_WINDOW = f"""
+WITH src AS MATERIALIZED (
+    SELECT s.business_key_hash AS k, s.normalized_payload AS attrs, s.raw_payload AS raw,
+           s.provenance_pointer AS prov
+    FROM staging_records s
+    WHERE s.tenant_id = :t AND s.import_job_id = :j AND s.schema_id = :sid AND {_NOT_EXCLUDED}
+      AND s.business_key_hash IS NOT NULL AND s.row_index > :a AND s.row_index <= :b
+), changed AS (
+    UPDATE entities e SET is_current = false, superseded_by_job_id = :j, updated_at = now()
+    FROM src s
+    WHERE e.tenant_id = :t AND e.schema_id = :sid AND e.is_current AND e.external_key = s.k
+      AND jsonb_strip_nulls(e.attributes) <> jsonb_strip_nulls(s.attrs)
+    RETURNING e.external_key AS k, e.version AS old_version
+)
+INSERT INTO entities (id, tenant_id, schema_id, external_key, attributes, raw_source_values,
+                      provenance_summary, version, is_current, import_job_id, created_at, updated_at)
+SELECT gen_random_uuid(), :t, :sid, s.k, s.attrs, s.raw,
+       s.prov || jsonb_build_object('import_job_id', CAST(:jtxt AS text)),
+       COALESCE(ch.old_version, 0) + 1, true, :j, now(), now()
+FROM src s
+LEFT JOIN entities c ON c.tenant_id = :t AND c.schema_id = :sid AND c.is_current AND c.external_key = s.k
+LEFT JOIN changed ch ON ch.k = s.k
+WHERE c.id IS NULL OR ch.k IS NOT NULL
+RETURNING version
+"""
+
+_KEYED_WINDOW_COUNT = f"""
+SELECT count(*) FROM staging_records s
+WHERE s.tenant_id = :t AND s.import_job_id = :j AND s.schema_id = :sid AND {_NOT_EXCLUDED}
+  AND s.business_key_hash IS NOT NULL AND s.row_index > :a AND s.row_index <= :b
+"""
+
+# Rows of a schema with no business key can never be matched: always version 1.
+_UNKEYED_WINDOW = f"""
+INSERT INTO entities (id, tenant_id, schema_id, external_key, attributes, raw_source_values,
+                      provenance_summary, version, is_current, import_job_id, created_at, updated_at)
+SELECT gen_random_uuid(), :t, :sid, NULL, s.normalized_payload, s.raw_payload,
+       s.provenance_pointer || jsonb_build_object('import_job_id', CAST(:jtxt AS text)),
+       1, true, :j, now(), now()
+FROM staging_records s
+WHERE s.tenant_id = :t AND s.import_job_id = :j AND s.schema_id = :sid AND {_NOT_EXCLUDED}
+  AND s.row_index > :a AND s.row_index <= :b
+  AND NOT EXISTS (SELECT 1 FROM entities x WHERE x.import_job_id = :j AND x.external_key IS NULL
+                  AND (x.provenance_summary->>'row')::int = s.row_index
+                  AND x.schema_id = :sid AND x.tenant_id = :t)
+RETURNING version
+"""
+
+
+async def apply_window(
     db: AsyncSession,
     tenant_id: uuid.UUID,
     job: ImportJob,
-    records: list[StagingRecord],
-    key_fields_by_schema: dict[uuid.UUID, list[str]],
-    confirm_deletions: bool = False,
+    schema_id: uuid.UUID,
+    keyed: bool,
+    after_row: int,
+    up_to_row: int,
 ) -> CommitStats:
-    """Write staging records into ``entities`` honouring the job's import mode."""
+    """Apply staged rows ``after_row < row_index <= up_to_row`` of one schema; caller commits."""
+    params = {
+        "t": tenant_id,
+        "j": job.id,
+        "jtxt": str(job.id),
+        "sid": schema_id,
+        "a": after_row,
+        "b": up_to_row,
+    }
     stats = CommitStats()
-    keyed: dict[tuple[uuid.UUID, str], StagingRecord] = {}
-    unkeyed: list[StagingRecord] = []
-
-    for rec in records:
-        key_fields = key_fields_by_schema.get(rec.schema_id, [])
-        if not key_fields:
-            unkeyed.append(rec)
-            continue
-        ext_key = entity_deduplicator.compute_composite_key(rec.normalized_payload, key_fields)
-        marker = (rec.schema_id, ext_key)
-        if marker in keyed:
-            raise DuplicateKeyError(
-                f"Rows {keyed[marker].row_index} and {rec.row_index} share the same business key."
-            )
-        keyed[marker] = rec
-
-    # Current entities for the affected schemas (one query per schema)
-    current: dict[tuple[uuid.UUID, str], Entity] = {}
-    for schema_id in {sid for sid, _ in keyed}:
-        res = await db.execute(
-            select(Entity)
-            .where(
-                Entity.tenant_id == tenant_id,
-                Entity.schema_id == schema_id,
-                Entity.is_current.is_(True),
-                Entity.external_key.is_not(None),
-            )
-            .with_for_update()
-        )
-        for ent in res.scalars().all():
-            assert ent.external_key is not None
-            current[(ent.schema_id, ent.external_key)] = ent
-
-    if job.import_mode == "FULL_SNAPSHOT":
-        incoming_schemas = {sid for sid, _ in keyed}
-        missing = [
-            ent
-            for (sid, ext_key), ent in current.items()
-            if sid in incoming_schemas and (sid, ext_key) not in keyed
-        ]
-        stats.missing_from_snapshot = len(missing)
-        if missing and not confirm_deletions:
-            raise DeletionsNotConfirmedError(len(missing))
-        for ent in missing:
-            ent.is_current = False
-            stats.retired += 1
-            stats.retired_ids.append(ent.id)
-
-    new_entities: list[tuple[StagingRecord, Entity]] = []
-
-    def _provenance(rec: StagingRecord) -> dict[str, object]:
-        return {**rec.provenance_pointer, "import_job_id": str(job.id)}
-
-    for (schema_id, ext_key), rec in keyed.items():
-        existing = current.get((schema_id, ext_key))
-        if existing is None:
-            entity = Entity(
-                tenant_id=tenant_id,
-                schema_id=schema_id,
-                external_key=ext_key,
-                attributes=rec.normalized_payload,
-                raw_source_values=rec.raw_payload,
-                provenance_summary=_provenance(rec),
-                version=1,
-                is_current=True,
-            )
-            stats.created += 1
-        elif _same_attributes(existing.attributes, rec.normalized_payload):
-            stats.unchanged += 1
-            continue
-        else:
-            existing.is_current = False
-            stats.superseded_ids.append(existing.id)
-            entity = Entity(
-                tenant_id=tenant_id,
-                schema_id=schema_id,
-                external_key=ext_key,
-                attributes=rec.normalized_payload,
-                raw_source_values=rec.raw_payload,
-                provenance_summary=_provenance(rec),
-                version=existing.version + 1,
-                is_current=True,
-            )
-            stats.updated += 1
-        db.add(entity)
-        new_entities.append((rec, entity))
-
-    for rec in unkeyed:
-        entity = Entity(
-            tenant_id=tenant_id,
-            schema_id=rec.schema_id,
-            external_key=None,
-            attributes=rec.normalized_payload,
-            raw_source_values=rec.raw_payload,
-            provenance_summary=_provenance(rec),
-            version=1,
-            is_current=True,
-        )
-        db.add(entity)
-        new_entities.append((rec, entity))
-        stats.created += 1
-
-    await db.flush()
-
-    # Link audit corrections made in staging to the entity they produced
-    for rec, entity in new_entities:
-        stats.entity_ids.append(entity.id)
-        corr_res = await db.execute(
-            select(EntityCorrection).where(
-                EntityCorrection.staging_record_id == rec.id,
-                EntityCorrection.tenant_id == tenant_id,
-            )
-        )
-        for corr in corr_res.scalars().all():
-            corr.entity_id = entity.id
-
+    # CTE results have no statistics, so the planner would pick nested loops over every current entity
+    # (quadratic as the table grows); hash joins keyed on external_key are what this statement needs.
+    await db.execute(text("SET LOCAL enable_nestloop = off"))
+    if keyed:
+        total = int((await db.execute(text(_KEYED_WINDOW_COUNT), params)).scalar_one())
+        versions = (await db.execute(text(_KEYED_WINDOW), params)).scalars().all()
+        stats.created = sum(1 for v in versions if v == 1)
+        stats.updated = sum(1 for v in versions if v > 1)
+        stats.unchanged = total - len(versions)
+    else:
+        versions = (await db.execute(text(_UNKEYED_WINDOW), params)).scalars().all()
+        stats.created = len(versions)
     return stats

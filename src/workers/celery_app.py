@@ -20,6 +20,7 @@ from src.core.config import settings  # noqa: E402
 from src.integrations.dispatcher import notify_event  # noqa: E402
 from src.knowledge.indexing import index_committed_job, reindex_entities  # noqa: E402
 from src.pipeline.import_pipeline import run_import_pipeline  # noqa: E402
+from src.validation.commit_runner import run_commit_job  # noqa: E402
 
 celery_app = Celery("onboarding", broker=settings.redis_url)
 celery_app.conf.update(
@@ -37,6 +38,11 @@ celery_app.conf.update(
 @celery_app.task(name="tasks.run_import_pipeline")  # type: ignore[untyped-decorator]
 def run_import_pipeline_task(tenant_id: str, job_id: str) -> None:
     asyncio.run(run_import_pipeline(tenant_id, job_id))
+
+
+@celery_app.task(name="tasks.run_commit_job")  # type: ignore[untyped-decorator]
+def run_commit_job_task(tenant_id: str, job_id: str) -> None:
+    asyncio.run(run_commit_job(tenant_id, job_id))
 
 
 @celery_app.task(name="tasks.index_committed_job")  # type: ignore[untyped-decorator]

@@ -9,6 +9,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.v1.utils import parse_uuid as _parse_uuid
+from src.core.config import settings
 from src.core.database import get_db_session
 from src.core.security import TokenData, get_current_user, require_roles
 from src.integrations.dispatcher import notify_event
@@ -21,6 +22,7 @@ from src.validation.approval_workflow import (
     RecordNotFoundError,
     approval_service,
 )
+from src.validation.commit_runner import run_commit_job
 from src.workers.dispatch import enqueue
 
 router = APIRouter(prefix="/staging", tags=["Staging & Human Approval Studio"])
@@ -250,6 +252,67 @@ async def bulk_exclude(
     return BulkResult(affected=n)
 
 
+class DuplicateReport(BaseModel):
+    groups: int
+    extra_rows: int
+    identical_groups: int
+    identical_extra_rows: int
+    conflicting_groups: int
+    suggestion: str
+
+
+class ResolveDuplicatesRequest(BaseModel):
+    keep: str = Field(default="first", pattern="^(first|last)$")
+    scope: str = Field(default="identical", pattern="^(identical|all)$")
+    reason: str = Field(min_length=3, max_length=500)
+
+
+@router.get("/{job_id}/duplicates", response_model=DuplicateReport)
+async def duplicates(
+    job_id: str,
+    current_user: TokenData = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Duplicate business keys in this import and the safest way to resolve them (a proposal, not an action)."""
+    _parse_uuid(job_id, "job_id")
+    try:
+        rep = await approval_service.duplicate_report(current_user.tenant_id, job_id, db)
+    except RecordNotFoundError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+    if rep["groups"] == 0:
+        hint = "No duplicate keys."
+    elif rep["conflicting_groups"] == 0:
+        hint = "Every duplicate is an exact copy: keeping the first of each loses nothing."
+    elif rep["identical_groups"] > 0:
+        hint = (
+            "Drop the exact copies automatically; review the conflicting groups, where the copies "
+            "carry different values, before choosing which row to keep."
+        )
+    else:
+        hint = "The copies carry different values: decide which occurrence is right (first or latest)."
+    return DuplicateReport(**rep, suggestion=hint)
+
+
+@router.post("/{job_id}/resolve-duplicates", response_model=BulkResult)
+async def resolve_duplicates(
+    job_id: str,
+    req: ResolveDuplicatesRequest,
+    current_user: TokenData = Depends(require_roles("ADMIN", "REVIEWER")),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Keep the first (or last) row per duplicated key and exclude the rest. Audited per row."""
+    _parse_uuid(job_id, "job_id")
+    try:
+        n = await approval_service.resolve_duplicates(
+            current_user.tenant_id, job_id, current_user.user_id, req.keep, req.scope, req.reason, db
+        )
+    except RecordNotFoundError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+    except JobStateError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
+    return BulkResult(affected=n)
+
+
 @router.post("/{job_id}/bulk-restore", response_model=BulkResult)
 async def bulk_restore(
     job_id: str,
@@ -326,13 +389,29 @@ async def approve_import_job(
             authorizer_user_id=current_user.user_id,
             db=db,
             confirm_deletions=confirm_deletions,
+            defer_above=settings.inline_commit_max_rows,
         )
     except RecordNotFoundError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
     except (JobStateError, DuplicateKeyError, DeletionsNotConfirmedError) as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
 
-    schedule_indexing = not result.already_committed and result.committed > 0
+    if result.status == "COMMITTING":
+        # Large import: validated now, written in the background; the wizard polls the job until COMMITTED
+        enqueue(background_tasks, run_commit_job, current_user.tenant_id, job_id)
+        return ApprovalResponse(
+            job_id=job_id,
+            status="COMMITTING",
+            committed_entities_count=0,
+            warning_records=result.warning_records,
+            message="Approved. This is a large import, so it is being committed in the background.",
+        )
+
+    # Embedding every row of a big import would take hours: only small results are indexed for semantic
+    # search (larger ones are answered by exact SQL and identifier lookup).
+    schedule_indexing = (
+        not result.already_committed and 0 < result.committed <= settings.auto_index_max_rows
+    )
     if schedule_indexing:
         # Only approved data is embedded and published for search
         enqueue(background_tasks, index_committed_job, current_user.tenant_id, job_id)

@@ -150,6 +150,40 @@ In the import wizard's mapping step the system proposes rules for the mapped fie
 
 New columns (`max_value`, `allowed_values`, `rule_sources`) are added by `python -m src.storage.init_db`; run it once after pulling.
 
+## Large imports
+
+Nothing in the import path holds a whole file in memory. The review screen shows 50 rows per page from
+the server (live counts from one grouped query, keyset paging, set-based "exclude all blocking rows"
+with one audit row per record). The pipeline stores rows in batches of 2,000 with a commit and a progress
+counter per batch, finds duplicate keys with SQL over stored hashes, and parses the next batch while the
+previous one is written. Approval validates up front, then commits window by window (20,000 rows per
+transaction) in the background for large jobs; an interrupted commit resumes where it stopped. Entities
+carry the job that created, superseded or retired them, so a rollback is one statement, not a list of ids.
+
+Measured on a developer laptop (Docker Postgres, one Celery worker, `scripts/bench_import_scale.py`):
+
+| 100,000-row workbook (30% invalid rows) | Result |
+|---|---|
+| Import to staging | 40 s (2,500 rows/s), API memory about 160 MB |
+| Summary / any page of 50 rows | 0.15-0.2 s |
+| Exclude 30,000 blocking rows | 3.5 s |
+| Approve and commit 70,000 rows | 9 s |
+| Rollback of 70,000 entities | 2.3 s |
+| Identifier lookup (`CUST-001`) over 70,000 records | 0.44 s |
+
+What is **not** measured: 1,000,000 rows (these figures are 100k, and run time was found to depend on
+indexes and query plans as much as on volume, so do not extrapolate blindly), worker memory at 1M, and
+imports on separate database hardware. Re-run `python scripts/bench_import_scale.py 1000000` (needs the
+`dev` extra for `xlsxwriter`) on your own machine before promising a figure. An `.xlsx` sheet cannot exceed
+1,048,576 rows, so larger files need CSV input, which is not implemented yet.
+
+Spreadsheet rows of an import larger than `AUTO_INDEX_MAX_ROWS` (default 5,000) are not embedded for
+semantic search (hours of model time). They stay answerable by exact SQL (counts, sums, filters) and by
+identifier lookup. Other settings: `MAX_UPLOAD_MB` (1024), `MAX_UNCOMPRESSED_MB` (8192),
+`INLINE_COMMIT_MAX_ROWS` (20,000), `TASK_TIME_LIMIT_SECONDS` (6 h). After pulling, run
+`python -m src.storage.init_db` once (new columns and indexes), and restart the API **and the Celery
+worker**: the import and the large commit run in the worker, which keeps old code until restarted.
+
 ## Sharing a demo through ngrok (one public URL)
 
 The browser must reach the UI and the API on the same origin, so the production build proxies `/api/v1/*` to the backend:

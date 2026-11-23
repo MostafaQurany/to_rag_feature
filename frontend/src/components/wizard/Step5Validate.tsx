@@ -7,6 +7,9 @@ import {
   bulkRestore,
   correctRecord,
   excludeRecord,
+  getDuplicates,
+  resolveDuplicates,
+  type DuplicateReport,
   listStagingPage,
   restoreRecord,
   type StagingRecord,
@@ -68,6 +71,21 @@ export default function Step5Validate({
   const [bulk, setBulk] = useState<'exclude' | 'restore' | null>(null);
   const [bulkReason, setBulkReason] = useState('');
   const [busy, setBusy] = useState(false);
+  const [dups, setDups] = useState<DuplicateReport | null>(null);
+  const [dupMode, setDupMode] = useState<null | { keep: 'first' | 'last'; scope: 'identical' | 'all' }>(null);
+  const [dupReason, setDupReason] = useState('');
+
+  const loadDups = useCallback(async () => {
+    try {
+      setDups(await getDuplicates(jobId));
+    } catch {
+      setDups(null); // the report is a convenience: never block the review on it
+    }
+  }, [jobId]);
+
+  useEffect(() => {
+    void loadDups();
+  }, [loadDups, summary.critical, summary.excluded]);
 
   const afterRow = cursors[pageIndex];
 
@@ -139,6 +157,24 @@ export default function Step5Validate({
     }
   };
 
+  const submitDup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!dupMode || dupReason.trim().length < 3) return;
+    setBusy(true);
+    try {
+      await resolveDuplicates(jobId, dupMode.keep, dupMode.scope, dupReason.trim());
+      setDupMode(null);
+      setDupReason('');
+      setCursors([null]);
+      setPageIndex(0);
+      await afterChange();
+    } catch (err) {
+      setError(problem(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const submitBulk = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!bulk || bulkReason.trim().length < 3) return;
@@ -182,6 +218,67 @@ export default function Step5Validate({
         )}
         <span className="px-2 py-1 rounded bg-emerald-50 text-emerald-700">{passPct}% rows pass on import</span>
       </div>
+
+      {dups && dups.groups > 0 && (
+        <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs space-y-2">
+          <div className="font-semibold text-amber-900">
+            {dups.groups.toLocaleString()} duplicated keys ({dups.extra_rows.toLocaleString()} extra rows):{' '}
+            {dups.identical_groups.toLocaleString()} groups are exact copies,{' '}
+            {dups.conflicting_groups.toLocaleString()} have different values.
+          </div>
+          <div className="text-gray-700">Suggestion: {dups.suggestion}</div>
+          <div className="flex flex-wrap gap-2">
+            {dups.identical_groups > 0 && (
+              <button
+                onClick={() => setDupMode({ keep: 'first', scope: 'identical' })}
+                className="px-3 py-1.5 rounded-lg bg-amber-600 text-white font-semibold"
+              >
+                Drop {dups.identical_extra_rows.toLocaleString()} exact copies (keep the first)
+              </button>
+            )}
+            {dups.conflicting_groups > 0 && (
+              <>
+                <button
+                  onClick={() => setDupMode({ keep: 'first', scope: 'all' })}
+                  className="px-3 py-1.5 rounded-lg border border-amber-400 text-amber-900"
+                >
+                  Keep the first of every duplicate
+                </button>
+                <button
+                  onClick={() => setDupMode({ keep: 'last', scope: 'all' })}
+                  className="px-3 py-1.5 rounded-lg border border-amber-400 text-amber-900"
+                >
+                  Keep the latest of every duplicate
+                </button>
+              </>
+            )}
+          </div>
+          {dupMode && (
+            <form onSubmit={submitDup} className="flex flex-wrap items-center gap-2">
+              <label className="text-gray-700">
+                Why? (recorded for every excluded row)
+                <input
+                  autoFocus
+                  value={dupReason}
+                  onChange={(e) => setDupReason(e.target.value)}
+                  placeholder="at least 3 characters"
+                  className="ml-2 w-72 px-2 py-1 border border-amber-400 rounded"
+                />
+              </label>
+              <button
+                type="submit"
+                disabled={busy || dupReason.trim().length < 3}
+                className="px-3 py-1 rounded bg-blue-600 text-white font-semibold disabled:opacity-40"
+              >
+                {busy ? 'Working…' : 'Apply'}
+              </button>
+              <button type="button" onClick={() => setDupMode(null)} className="px-3 py-1 rounded border border-gray-300 text-gray-700">
+                Cancel
+              </button>
+            </form>
+          )}
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-2 text-xs">
         {tabs.map((t) => (

@@ -195,6 +195,11 @@ export interface ImportJob {
   error_message: string | null;
   files: JobFile[];
   quality: JobQuality | null;
+  // progress and result of long steps, filled in while the server works
+  rows_processed?: number | null;
+  commit_included?: number | null;
+  commit_progress?: { after_row: number; created: number; updated: number; unchanged: number } | null;
+  commit?: { created: number; updated: number; unchanged: number; retired: number; warning_records: number } | null;
 }
 
 export const createJob = (title: string, import_mode: string) =>
@@ -421,6 +426,30 @@ export const listStagingPage = (
   if (opts.afterRow != null) q.set('after_row', String(opts.afterRow));
   return apiFetch<StagingPage>(`/staging/${jobId}/records?${q.toString()}`);
 };
+
+export interface DuplicateReport {
+  groups: number;
+  extra_rows: number;
+  identical_groups: number;
+  identical_extra_rows: number;
+  conflicting_groups: number;
+  suggestion: string;
+}
+
+/** Duplicate business keys in this import, split into exact copies and conflicting ones. */
+export const getDuplicates = (jobId: string) => apiFetch<DuplicateReport>(`/staging/${jobId}/duplicates`);
+
+/** Keep the first/last row per duplicated key and exclude the rest (audited per row on the server). */
+export const resolveDuplicates = (
+  jobId: string,
+  keep: 'first' | 'last',
+  scope: 'identical' | 'all',
+  reason: string,
+) =>
+  apiFetch<{ affected: number }>(`/staging/${jobId}/resolve-duplicates`, {
+    method: 'POST',
+    body: JSON.stringify({ keep, scope, reason }),
+  });
 
 /** Leave out every record of one status in one request (audited per record on the server). */
 export const bulkExclude = (jobId: string, status: 'CRITICAL_ERROR' | 'WARNING', reason: string) =>

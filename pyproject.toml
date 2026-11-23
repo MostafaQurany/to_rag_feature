@@ -40,6 +40,7 @@ dev = [
     "pytest-cov>=5.0.0",
     "ruff>=0.4.4",
     "mypy>=1.10.0",
+    "xlsxwriter>=3.2.0",  # scripts/bench_import_scale.py
 ]
 
 [build-system]

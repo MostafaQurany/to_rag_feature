@@ -42,6 +42,11 @@ class Settings(BaseSettings):
     max_upload_mb: int = Field(default=1024, alias="MAX_UPLOAD_MB")
     max_uncompressed_mb: int = Field(default=8192, alias="MAX_UNCOMPRESSED_MB")
     task_time_limit_seconds: int = Field(default=6 * 3600, alias="TASK_TIME_LIMIT_SECONDS")
+    # Spreadsheet rows are embedded for semantic search only for small imports; larger ones are answered
+    # by exact SQL and identifier lookup (embedding 1M rows is hours of model time).
+    auto_index_max_rows: int = Field(default=5000, alias="AUTO_INDEX_MAX_ROWS")
+    # Imports with more included rows than this are committed in the background (progress is polled)
+    inline_commit_max_rows: int = Field(default=20000, alias="INLINE_COMMIT_MAX_ROWS")
     minio_endpoint: str = Field(default="127.0.0.1:9002", alias="MINIO_ENDPOINT")
     minio_access_key: str = Field(default="minioadmin", alias="MINIO_ACCESS_KEY")
     minio_secret_key: str = Field(default="minioadminpassword", alias="MINIO_SECRET_KEY")

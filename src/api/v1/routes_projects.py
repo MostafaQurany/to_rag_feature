@@ -47,6 +47,11 @@ class ImportJobResponse(BaseModel):
     error_message: str | None
     files: list[DocumentFileResponse]
     quality: dict[str, Any] | None = None
+    # progress and result of long steps (read by the wizard while it polls)
+    rows_processed: int | None = None
+    commit_included: int | None = None
+    commit_progress: dict[str, Any] | None = None
+    commit: dict[str, Any] | None = None
 
 
 @router.post("/jobs", response_model=ImportJobResponse, status_code=status.HTTP_201_CREATED)
@@ -160,6 +165,10 @@ def _job_response(job: ImportJob) -> ImportJobResponse:
             for f in job.files
         ],
         quality=(job.config or {}).get("quality"),
+        rows_processed=(job.config or {}).get("rows_processed"),
+        commit_included=((job.config or {}).get("commit_options") or {}).get("included"),
+        commit_progress=(job.config or {}).get("commit_progress"),
+        commit=(job.config or {}).get("commit"),
     )
 
 
