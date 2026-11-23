@@ -57,49 +57,69 @@ class SchemaMappingEngine:
     def _clean_header(self, h: str) -> str:
         return re.sub(r"[_\-\s]+", " ", h.strip().lower())
 
+    def _variants(self, header: str) -> list[str]:
+        """The header itself plus each part of a bilingual/annotated header.
+
+        "Full Name / الاسم" -> ["full name / الاسم", "full name", "الاسم"];
+        "Amount (EGP)" -> ["amount (egp)", "amount", "egp"].
+        """
+        out = [self._clean_header(header)]
+        for part in re.split(r"[/|()\[\]،,;:]+", header):
+            cleaned = self._clean_header(part)
+            if cleaned and cleaned not in out:
+                out.append(cleaned)
+        return out
+
     def match_columns_heuristic(
         self, source_headers: list[str], target_fields: list[str]
     ) -> list[ColumnMappingCandidate]:
         """High-speed heuristic matching using normalized business dictionaries."""
         results: list[ColumnMappingCandidate] = []
+        cleaned_targets = {tf: self._clean_header(tf) for tf in target_fields}
 
         for src_h in source_headers:
-            cleaned_src = self._clean_header(src_h)
-
-            # Check ambiguity first
-            if cleaned_src in AMBIGUOUS_COLUMNS:
-                results.append(
-                    ColumnMappingCandidate(
-                        source_column=src_h,
-                        target_field=None,
-                        confidence=0.5,
-                        is_ambiguous=True,
-                        ambiguity_options=AMBIGUOUS_COLUMNS[cleaned_src],
-                        reasoning=f"Header '{src_h}' is ambiguous and can represent multiple metrics.",
-                    )
-                )
-                continue
+            variants = self._variants(src_h)
 
             matched_field: str | None = None
             highest_conf = 0.0
             reasoning = "No automatic match found."
 
-            # Direct exact match with target fields
-            for tf in target_fields:
-                cleaned_tf = self._clean_header(tf)
-                if cleaned_src == cleaned_tf:
-                    matched_field = tf
-                    highest_conf = 1.0
+            # 1. A header that names a field of THIS schema is not ambiguous for this schema.
+            for tf, cleaned_tf in cleaned_targets.items():
+                if cleaned_tf in variants:
+                    matched_field, highest_conf = tf, 1.0
                     reasoning = "Exact normalized name match."
                     break
 
-                # Synonym match
-                synonyms = CANONICAL_SYNONYMS.get(tf, [])
-                if any(self._clean_header(s) == cleaned_src for s in synonyms):
-                    matched_field = tf
-                    highest_conf = 0.95
-                    reasoning = f"Matched known business synonym for '{tf}'."
-                    break
+            # 2. Known business synonyms.
+            if matched_field is None:
+                for tf in target_fields:
+                    synonyms = {self._clean_header(s) for s in CANONICAL_SYNONYMS.get(tf, [])}
+                    if synonyms & set(variants):
+                        matched_field, highest_conf = tf, 0.95
+                        reasoning = f"Matched known business synonym for '{tf}'."
+                        break
+
+            # 3. Genuinely ambiguous headers, but only options that exist in this schema are offered.
+            if matched_field is None:
+                for variant in variants:
+                    options = [o for o in AMBIGUOUS_COLUMNS.get(variant, []) if o in target_fields]
+                    if options:
+                        results.append(
+                            ColumnMappingCandidate(
+                                source_column=src_h,
+                                target_field=None,
+                                confidence=0.5,
+                                is_ambiguous=True,
+                                ambiguity_options=options,
+                                reasoning=f"Header '{src_h}' is ambiguous and can represent multiple fields.",
+                            )
+                        )
+                        break
+                else:
+                    options = []
+                if options:
+                    continue
 
             results.append(
                 ColumnMappingCandidate(

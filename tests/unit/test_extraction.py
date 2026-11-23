@@ -195,3 +195,24 @@ def test_small_tables_stay_in_one_chunk_with_their_context():
     assert "Layla" in first.content and "120,000.00" in first.content  # value keeps its context
     assert first.provenance["source_type"] == "table" and first.page_number == 1
     assert len(chunks) == 1 + 40 and chunks[1].provenance["source_type"] == "table_row"
+
+
+def test_bilingual_headers_map_and_ambiguity_is_limited_to_the_schema():
+    from src.schemas.mapping_engine import mapping_engine
+
+    fields = ["customer_id", "full_name", "phone", "status"]
+    by = {
+        c.source_column: c
+        for c in mapping_engine.match_columns_heuristic(
+            ["Customer ID", "Full Name / الاسم", "Phone", "Status", "Balance"], fields
+        )
+    }
+    assert by["Full Name / الاسم"].target_field == "full_name"
+    assert by["Status"].target_field == "status" and not by["Status"].is_ambiguous  # field exists here
+    # 'Balance' could be several things, but none of them exist in this schema -> no false options
+    assert by["Balance"].target_field is None and not by["Balance"].is_ambiguous
+
+    loan = mapping_engine.match_columns_heuristic(
+        ["Balance"], ["outstanding_balance", "account_balance", "customer_id"]
+    )[0]
+    assert loan.is_ambiguous and loan.ambiguity_options == ["outstanding_balance", "account_balance"]
