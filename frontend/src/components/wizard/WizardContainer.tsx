@@ -45,9 +45,13 @@ import Step7Approve from './Step7Approve';
 import Step8Complete from './Step8Complete';
 
 /** A sheet's columns with the sample values the server uses to infer a type for new fields. */
-function columnsOf(sheet: { headers: string[]; preview_rows: Record<string, unknown>[] }): NewColumn[] {
+function columnsOf(
+  sheet: { headers: string[]; preview_rows: Record<string, unknown>[] },
+  refs: Record<string, { schema: string; field: string }> = {},
+): NewColumn[] {
   return sheet.headers.map((h) => ({
     source_column: h,
+    ...(refs[h] ? { references_schema: refs[h].schema, references_field: refs[h].field } : {}),
     sample_values: sheet.preview_rows
       .map((r) => r[h])
       .filter((v) => v !== null && v !== undefined && v !== '')
@@ -86,6 +90,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
   const [error, setError] = useState<string | null>(null);
   const [indexedDocs, setIndexedDocs] = useState<KnowledgeFile[]>([]);
   const [extraJobs, setExtraJobs] = useState<{ id: string; title: string }[]>([]);
+  const [refs, setRefs] = useState<Record<string, { schema: string; field: string }>>({});
   const [ruleSuggestions, setRuleSuggestions] = useState<RuleSuggestion[]>([]);
   const [acceptedRules, setAcceptedRules] = useState<Set<string>>(new Set());
 
@@ -172,7 +177,11 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
       const next: Record<string, string> = {};
       const conf: Record<string, number> = {};
       const amb: Record<string, string[]> = {};
+      const found: Record<string, { schema: string; field: string }> = {};
       for (const m of res.mappings) {
+        if (m.references_schema && m.references_field) {
+          found[m.source_column] = { schema: m.references_schema, field: m.references_field };
+        }
         if (m.is_ambiguous) amb[m.source_column] = m.ambiguity_options;
         if (m.target_field) {
           next[m.source_column] = m.target_field;
@@ -181,6 +190,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
           next[m.source_column] = NEW_FIELD; // no matching field: create one unless the user opts out
         }
       }
+      setRefs(found);
       setMapping(next);
       setConfidence(conf);
       setAmbiguous(amb);
@@ -269,7 +279,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
         const finalMapping = { ...mapping };
         const newCols = currentSheet.headers.filter((h) => finalMapping[h] === NEW_FIELD);
         if (newCols.length) {
-          const wanted = columnsOf(currentSheet).filter((c) => newCols.includes(c.source_column));
+          const wanted = columnsOf(currentSheet, refs).filter((c) => newCols.includes(c.source_column));
           for (const f of await extendSchema(schemaId, wanted)) finalMapping[f.source_column] = f.field_name;
           setMapping(finalMapping);
           setSchemas(await listSchemas());
@@ -502,6 +512,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
               }}
               unmappedRequired={unmappedRequired}
               targetFields={currentSchema?.fields ?? []}
+              references={refs}
               ruleSuggestions={ruleSuggestions}
               acceptedRules={acceptedRules}
               onToggleRule={(f) =>

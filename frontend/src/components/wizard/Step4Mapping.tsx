@@ -20,6 +20,7 @@ export default function Step4Mapping({
   targetFields,
   ambiguous,
   resolved,
+  references,
   ruleSuggestions,
   acceptedRules,
   onToggleRule,
@@ -35,6 +36,7 @@ export default function Step4Mapping({
   targetFields: SchemaField[];
   ambiguous: Record<string, string[]>;
   resolved: Set<string>;
+  references: Record<string, { schema: string; field: string }>;
   ruleSuggestions: RuleSuggestion[];
   acceptedRules: Set<string>;
   onToggleRule: (field: string) => void;
@@ -137,10 +139,12 @@ export default function Step4Mapping({
                   <td className="px-3 py-2 text-gray-500">
                     {ambiguous[h] && !resolved.has(h)
                       ? `could be: ${ambiguous[h].join(', ')}`
+                      : target === NEW_FIELD && references[h]
+                      ? `new field linked to ${references[h].schema}.${references[h].field} (every value exists there)`
                       : target === NEW_FIELD
                       ? 'no matching field: one will be created (type inferred from the values)'
                       : conf !== undefined
-                      ? `${Math.round(conf * 100)}%`
+                      ? `${Math.round(conf * 100)}%${references[h] ? ` · references ${references[h].schema}.${references[h].field}` : ''}`
                       : target
                       ? 'manual'
                       : 'no suggestion'}

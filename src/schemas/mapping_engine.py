@@ -7,6 +7,7 @@ import re
 from pydantic import BaseModel, Field
 
 from src.core.llm_provider import BaseLLMProvider, get_llm_provider
+from src.schemas.inference import infer_type
 
 
 class ColumnMappingCandidate(BaseModel):
@@ -16,6 +17,9 @@ class ColumnMappingCandidate(BaseModel):
     is_ambiguous: bool = False
     ambiguity_options: list[str] = Field(default_factory=list)
     reasoning: str
+    # set when the column's values all exist as a key in another schema (a foreign key)
+    references_schema: str | None = None
+    references_field: str | None = None
 
 
 class MappingSuggestionPayload(BaseModel):
@@ -25,6 +29,8 @@ class MappingSuggestionPayload(BaseModel):
     overall_confidence: float
     requires_user_disambiguation: bool
 
+
+_IDENTIFIER_TOKENS = {"id", "key", "number", "no", "code", "ssn", "nid"}
 
 # The wizard must not wait on a slow model: past this the dictionary result is used as is.
 AI_MAPPING_TIMEOUT_SECONDS = 25.0
@@ -138,6 +144,25 @@ class SchemaMappingEngine:
 
         return results
 
+    @staticmethod
+    def _plausible(target: str, info: str, values: list[str]) -> bool:
+        """Deterministic guard on an AI pick: the sample values must be able to live in that field."""
+        vals = [v for v in values if v and v.strip()]
+        if not vals:
+            return True
+        dtype = info.split(",")[0].strip()
+        kind = infer_type(vals)[0]
+        if dtype in {"NUMERIC", "INTEGER"} and kind not in {"NUMERIC", "INTEGER"}:
+            return False
+        if dtype == "DATE" and kind != "DATE":
+            return False
+        if dtype == "BOOLEAN" and kind != "BOOLEAN":
+            return False
+        tokens = {t for t in target.lower().split("_") if t}
+        if tokens & _IDENTIFIER_TOKENS and not any(ch.isdigit() for v in vals for ch in v):
+            return False  # an identifier/number field is not filled with words (e.g. a city)
+        return True
+
     async def _ai_fill(
         self,
         candidates: list[ColumnMappingCandidate],
@@ -209,6 +234,8 @@ Rules:
             col = by_col.get(pick.get("source_column", "")) if isinstance(pick, dict) else None
             target = pick.get("target_field") if isinstance(pick, dict) else None
             if col is None or col.target_field or target not in free or target in used:
+                continue
+            if not self._plausible(target, field_info.get(target, ""), samples.get(col.source_column, [])):
                 continue
             col.target_field = target
             col.confidence = 0.7

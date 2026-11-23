@@ -158,3 +158,119 @@ async def test_suggest_and_apply_rules_then_validation_uses_them() -> None:
             headers=h,
         )
         assert bad.status_code == 422  # min_value on a text field
+
+
+@pytest.mark.asyncio
+async def test_foreign_key_columns_are_detected_from_data_and_linked() -> None:
+    from src.core.database import tenant_context
+    from src.storage.models import Entity
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        slug = f"fk-{uuid.uuid4().hex[:8]}"
+        reg = (
+            await client.post(
+                "/api/v1/auth/register-tenant",
+                json={
+                    "company_name": slug,
+                    "slug": slug,
+                    "admin_name": "Admin",
+                    "admin_email": f"a@{slug}.com",
+                    "admin_password": "SecurePassword123!",
+                },
+            )
+        ).json()
+        h = {"Authorization": f"Bearer {reg['access_token']}"}
+        cust = (
+            await client.post(
+                "/api/v1/schemas",
+                json={
+                    "name": "Customer",
+                    "fields": [
+                        {"field_name": "customer_id", "data_type": "STRING", "is_key": True, "is_required": True}
+                    ],
+                },
+                headers=h,
+            )
+        ).json()
+        loan = (
+            await client.post(
+                "/api/v1/schemas",
+                json={
+                    "name": "Loan",
+                    "fields": [
+                        {"field_name": "loan_id", "data_type": "STRING"},
+                        {"field_name": "customer_name", "data_type": "STRING"},
+                    ],
+                },
+                headers=h,
+            )
+        ).json()
+    async with tenant_context(reg["tenant_id"]) as db:
+        for i in (1, 2, 3):
+            db.add(
+                Entity(
+                    tenant_id=uuid.UUID(reg["tenant_id"]),
+                    schema_id=uuid.UUID(cust["id"]),
+                    external_key=f"CUST-00{i}",
+                    attributes={"customer_id": f"CUST-00{i}"},
+                    raw_source_values={},
+                    provenance_summary={},
+                    version=1,
+                    is_current=True,
+                )
+            )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        rows = [
+            {"Loan Ref": "L1", "Borrower Key": "CUST-001", "Ghost": "X-1"},
+            {"Loan Ref": "L2", "Borrower Key": "CUST-002", "Ghost": "X-2"},
+        ]
+        res = await client.post(
+            "/api/v1/schemas/suggest-mapping",
+            json={"schema_id": loan["id"], "source_headers": ["Loan Ref", "Borrower Key", "Ghost"], "sample_rows": rows},
+            headers=h,
+        )
+        assert res.status_code == 200, res.text
+        by = {m["source_column"]: m for m in res.json()["mappings"]}
+        assert by["Borrower Key"]["references_schema"] == "Customer"
+        assert by["Borrower Key"]["references_field"] == "customer_id"
+        assert by["Borrower Key"]["target_field"] is None  # not guessed as customer_name
+        assert by["Ghost"]["references_schema"] is None  # values unknown to any key -> never linked
+
+        made = await client.post(
+            f"/api/v1/schemas/{loan['id']}/extend",
+            json={
+                "columns": [
+                    {
+                        "source_column": "Borrower Key",
+                        "sample_values": ["CUST-001"],
+                        "references_schema": "Customer",
+                        "references_field": "customer_id",
+                    }
+                ]
+            },
+            headers=h,
+        )
+        assert made.status_code == 201, made.text
+        assert made.json()[0]["field_name"] == "borrower_key"
+        fields = {
+            f["field_name"]: f
+            for s in (await client.get("/api/v1/schemas", headers=h)).json()
+            if s["id"] == loan["id"]
+            for f in s["fields"]
+        }
+        assert fields["borrower_key"]["references_schema"] == "Customer"
+
+        # next time the same column maps straight to the field that already references Customer
+        again = await client.post(
+            "/api/v1/schemas/suggest-mapping",
+            json={"schema_id": loan["id"], "source_headers": ["Borrower Key"], "sample_rows": rows},
+            headers=h,
+        )
+        assert again.json()["mappings"][0]["target_field"] == "borrower_key"
+
+        bad = await client.post(
+            f"/api/v1/schemas/{loan['id']}/extend",
+            json={"columns": [{"source_column": "X", "references_schema": "Nope", "references_field": "id"}]},
+            headers=h,
+        )
+        assert bad.status_code == 422

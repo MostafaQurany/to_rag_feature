@@ -16,6 +16,7 @@ from src.core.database import get_db_session
 from src.core.security import TokenData, get_current_user, require_roles
 from src.schemas.inference import infer_type, slug_field_name
 from src.schemas.mapping_engine import MappingSuggestionPayload, mapping_engine
+from src.schemas.references import detect_references
 from src.schemas.registry import schema_registry
 from src.schemas.rules import FieldRuleState, suggest_rules
 from src.storage.models import SchemaDefinition, SchemaField
@@ -134,6 +135,7 @@ async def suggest_field_mapping(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Schema definition not found.")
 
     target_field_names = [f.field_name for f in schema_def.fields]
+    samples = _samples(req.source_headers, req.sample_rows)
 
     suggestions = await mapping_engine.suggest_mappings(
         schema_id=str(schema_def.id),
@@ -143,8 +145,28 @@ async def suggest_field_mapping(
         field_info={
             f.field_name: f"{f.data_type}{', required' if f.is_required else ''}" for f in schema_def.fields
         },
-        samples=_samples(req.source_headers, req.sample_rows),
+        samples=samples,
     )
+    # A column whose values all exist as a key of another schema is a foreign key, not a name field.
+    detected = await detect_references(db, current_user.tenant_id, schema_def, samples)
+    for cand in suggestions.mappings:
+        ref = detected.get(cand.source_column)
+        if ref is None:
+            continue
+        existing = next(
+            (
+                f.field_name
+                for f in schema_def.fields
+                if f.references_schema == ref.schema_name and f.references_field == ref.field_name
+            ),
+            None,
+        )
+        cand.target_field = existing
+        cand.confidence = 0.95
+        cand.is_ambiguous = False
+        cand.ambiguity_options = []
+        cand.references_schema, cand.references_field = ref.schema_name, ref.field_name
+        cand.reasoning = f"All sampled values exist in {ref.schema_name}.{ref.field_name}."
     return suggestions
 
 
@@ -294,6 +316,8 @@ async def create_schema(
 class NewColumn(BaseModel):
     source_column: str = Field(min_length=1, max_length=255)
     sample_values: list[str] = Field(default_factory=list, max_length=50)
+    references_schema: str | None = Field(default=None, max_length=100)
+    references_field: str | None = Field(default=None, max_length=100)
 
 
 class ExtendSchemaRequest(BaseModel):
@@ -326,6 +350,11 @@ def _fields_for(columns: list[NewColumn], taken: set[str]) -> list[tuple[NewColu
             for key in ("min_value", "precision", "scale"):
                 if key in suggestion.changes:
                     setattr(new_field, key, Decimal(str(suggestion.changes[key])) if key == "min_value" else suggestion.changes[key])
+        if col.references_schema and col.references_field:
+            new_field.references_schema = col.references_schema
+            new_field.references_field = col.references_field
+            new_field.data_type = "STRING"  # keys are compared as text
+            new_field.precision = new_field.scale = None
         out.append((col, new_field))
     return out
 
@@ -355,6 +384,12 @@ async def extend_schema(
     if not schema_def:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Schema definition not found.")
     taken = {f.field_name for f in schema_def.fields}
+    wanted_refs = {(c.references_schema, c.references_field) for c in req.columns if c.references_schema}
+    if wanted_refs:
+        known = {(s.name, f.field_name) for s in await _tenant_schemas(db, current_user.tenant_id) for f in s.fields}
+        for ref in wanted_refs:
+            if ref not in known:
+                raise HTTPException(status_code=422, detail=f"Reference {ref[0]}.{ref[1]} does not exist.")
     created: list[CreatedField] = []
     for col, field in _fields_for(req.columns, taken):
         db.add(SchemaField(schema_id=schema_def.id, **field.model_dump()))

@@ -283,3 +283,29 @@ def test_rule_suggestions_from_field_names_never_override_existing_rules():
     assert suggest_rules(FieldRuleState("finance_amount", "NUMERIC", min_value="-5", precision=12, scale=3), {}) is None
     assert suggest_rules(FieldRuleState("amount_note", "STRING"), {}) is None
     assert suggest_rules(FieldRuleState("customer_id", "STRING", is_key=True), others) is None
+
+
+def test_ai_pick_is_rejected_when_the_values_cannot_live_in_the_field():
+    import asyncio
+    import json
+
+    from src.core.llm_provider import MockLLMProvider
+    from src.schemas.mapping_engine import SchemaMappingEngine
+
+    picks = {
+        "mappings": [
+            {"source_column": "City", "target_field": "national_id"},
+            {"source_column": "Size", "target_field": "finance_amount"},
+        ]
+    }
+    payload = asyncio.run(
+        SchemaMappingEngine(MockLLMProvider(json.dumps(picks))).suggest_mappings(
+            "sid",
+            "S",
+            ["City", "Size"],
+            ["national_id", "finance_amount"],
+            field_info={"national_id": "STRING", "finance_amount": "NUMERIC"},
+            samples={"City": ["Cairo", "Sohag"], "Size": ["large", "small"]},
+        )
+    )
+    assert all(m.target_field is None for m in payload.mappings)  # words in an ID field / a number field

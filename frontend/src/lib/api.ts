@@ -267,6 +267,8 @@ export interface MappingCandidate {
   is_ambiguous: boolean;
   ambiguity_options: string[];
   reasoning: string;
+  references_schema?: string | null;
+  references_field?: string | null;
 }
 
 export const suggestMapping = (
@@ -314,6 +316,8 @@ export const applyRules = (schemaId: string, rules: RuleSuggestion[]) =>
 export interface NewColumn {
   source_column: string;
   sample_values: string[];
+  references_schema?: string;
+  references_field?: string;
 }
 
 export const extendSchema = (schemaId: string, columns: NewColumn[]) =>
