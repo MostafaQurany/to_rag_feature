@@ -241,10 +241,10 @@ class ApprovalWorkflowService:
                     WITH changed AS (
                         UPDATE staging_records s SET validation_status = CASE
                             WHEN EXISTS (
-                                SELECT 1 FROM jsonb_array_elements(COALESCE(s.validation_errors, '[]'::jsonb)) e
+                                SELECT 1 FROM jsonb_array_elements((CASE WHEN jsonb_typeof(s.validation_errors) = 'array' THEN s.validation_errors ELSE '[]'::jsonb END)) e
                                 WHERE e->>'severity' = 'CRITICAL'
                             ) THEN 'CRITICAL_ERROR'
-                            WHEN jsonb_array_length(COALESCE(s.validation_errors, '[]'::jsonb)) > 0 THEN 'WARNING'
+                            WHEN jsonb_array_length((CASE WHEN jsonb_typeof(s.validation_errors) = 'array' THEN s.validation_errors ELSE '[]'::jsonb END)) > 0 THEN 'WARNING'
                             ELSE 'VALID' END
                         WHERE s.tenant_id = :t AND s.import_job_id = :j AND s.validation_status = 'EXCLUDED'
                         RETURNING s.id, s.validation_status

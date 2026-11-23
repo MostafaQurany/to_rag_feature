@@ -38,6 +38,10 @@ class Settings(BaseSettings):
     # Storage
     storage_backend: str = Field(default="local", alias="STORAGE_BACKEND")
     storage_local_dir: str = Field(default="data/raw", alias="STORAGE_LOCAL_DIR")
+    # Large imports (a spreadsheet with ~1M rows is 50-150 MB zipped and several GB of XML once unzipped)
+    max_upload_mb: int = Field(default=1024, alias="MAX_UPLOAD_MB")
+    max_uncompressed_mb: int = Field(default=8192, alias="MAX_UNCOMPRESSED_MB")
+    task_time_limit_seconds: int = Field(default=6 * 3600, alias="TASK_TIME_LIMIT_SECONDS")
     minio_endpoint: str = Field(default="127.0.0.1:9002", alias="MINIO_ENDPOINT")
     minio_access_key: str = Field(default="minioadmin", alias="MINIO_ACCESS_KEY")
     minio_secret_key: str = Field(default="minioadminpassword", alias="MINIO_SECRET_KEY")

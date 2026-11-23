@@ -44,6 +44,9 @@ class ValidationResult(BaseModel):
 
 def json_safe(value: Any) -> Any:
     """Convert validator output into JSON/JSONB-safe values (Decimal -> exact string)."""
+    kind = type(value)
+    if kind is str or kind is int or kind is bool or kind is float or value is None:
+        return value  # the common case, answered without the isinstance chain (runs per cell at 1M rows)
     if isinstance(value, Decimal):
         return format(value, "f")
     if isinstance(value, datetime):
@@ -267,6 +270,11 @@ class DeterministicValidator:
                     continue
             return None
 
+        if len(text) == 10 and text[4] == "-" and text[7] == "-":
+            try:  # fast path for the usual YYYY-MM-DD; anything else (or 2026-02-31) takes the full path below
+                return date.fromisoformat(text).isoformat(), []
+            except ValueError:
+                pass
         iso = _try(_ISO_FORMATS)
         if iso:
             return iso.isoformat(), []

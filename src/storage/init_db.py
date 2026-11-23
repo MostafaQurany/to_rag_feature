@@ -70,6 +70,8 @@ async def init_database() -> None:
             "ALTER TABLE schema_fields ADD COLUMN IF NOT EXISTS max_value NUMERIC(38,10);",
             "ALTER TABLE schema_fields ADD COLUMN IF NOT EXISTS allowed_values JSONB;",
             "ALTER TABLE schema_fields ADD COLUMN IF NOT EXISTS rule_sources JSONB;",
+            "ALTER TABLE staging_records ADD COLUMN IF NOT EXISTS business_key_hash VARCHAR(64);",
+            "ALTER TABLE staging_records ADD COLUMN IF NOT EXISTS fingerprint_hash VARCHAR(32);",
         ):
             await conn.execute(text(ddl))
         for ddl in (
@@ -78,6 +80,8 @@ async def init_database() -> None:
             "CREATE INDEX IF NOT EXISTS idx_staging_job_row "
             "ON staging_records (tenant_id, import_job_id, row_index);",
             "CREATE INDEX IF NOT EXISTS idx_corrections_staging ON entity_corrections (staging_record_id);",
+            # superseded by the (tenant, job, status, row) index; one fewer index to maintain per inserted row
+            "DROP INDEX IF EXISTS idx_staging_status;",
         ):
             await conn.execute(text(ddl))
         await conn.execute(text(

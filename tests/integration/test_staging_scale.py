@@ -117,3 +117,78 @@ async def test_another_company_cannot_page_or_bulk_edit_the_job() -> None:
         assert res.status_code == 404
         s = await _get(client, a, f"/api/v1/staging/{job}/summary")
         assert s["excluded"] == 0
+
+
+@pytest.mark.asyncio
+async def test_bulk_restore_handles_a_clean_row_that_was_excluded_by_hand() -> None:
+    """A row with no validation errors stores JSON null, not an empty list: restore must not choke on it."""
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        t = await _register(client)
+        job = await _seed_job(t, _rows(6))  # rows 3 and 6 invalid
+        clean = (await _get(client, t, f"/api/v1/staging/{job}/records?status=VALID&limit=1"))["items"][0]
+        one = await client.post(
+            f"/api/v1/staging/{job}/records/{clean['id']}/exclude", json={"reason": "not needed"}, headers=_auth(t)
+        )
+        assert one.status_code == 200
+        back = await client.post(f"/api/v1/staging/{job}/bulk-restore", json={"reason": "undo all"}, headers=_auth(t))
+        assert back.status_code == 200 and back.json() == {"affected": 1}
+        s = await _get(client, t, f"/api/v1/staging/{job}/summary")
+        assert (s["valid"], s["critical"], s["excluded"]) == (4, 2, 0)
+
+
+@pytest.mark.asyncio
+async def test_pipeline_flags_duplicates_in_sql_and_reports_progress() -> None:
+    import asyncio
+    import io
+
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Loans"
+    ws.append(["contract_number", "customer_name", "finance_amount", "currency"])
+    ws.append(["LN-1", "Ahmed", "1000", "EGP"])  # row 2: first of its key
+    ws.append(["LN-2", "Sara", "2000", "EGP"])  # row 3
+    ws.append(["LN-1", "Other", "9", "EGP"])  # row 4: same key as row 2 -> blocking
+    ws.append(["LN-3", "Sara", "2000", "EGP"])  # row 5: same values as row 3, different key -> warning
+    ws.append(["LN-4", "Mona", "3000", "EGP"])  # row 6: clean
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        t = await _register(client)
+        h = _auth(t)
+        loan = next(s for s in (await client.get("/api/v1/schemas", headers=h)).json() if s["name"] == "LoanContract")
+        job = (await client.post("/api/v1/projects/jobs", json={"title": "d", "import_mode": "DELTA"}, headers=h)).json()
+        up = await client.post(
+            f"/api/v1/projects/jobs/{job['id']}/upload",
+            files={"file": ("d.xlsx", buf.getvalue(), "application/octet-stream")},
+            headers=h,
+        )
+        assert up.status_code == 201, up.text
+        mapping = {c: c for c in ("contract_number", "customer_name", "finance_amount", "currency")}
+        started = await client.post(
+            f"/api/v1/projects/jobs/{job['id']}/process",
+            json={"schema_id": loan["id"], "mapping": mapping, "sheet_name": "Loans"},
+            headers=h,
+        )
+        assert started.status_code == 202, started.text
+        for _ in range(100):
+            done = (await client.get(f"/api/v1/projects/jobs/{job['id']}", headers=h)).json()
+            if done["status"] in ("STAGING", "FAILED"):
+                break
+            await asyncio.sleep(0.2)
+        assert done["status"] == "STAGING", done
+
+        s = await _get(client, t, f"/api/v1/staging/{job['id']}/summary")
+        assert (s["total"], s["critical"], s["warning"], s["valid"]) == (5, 1, 1, 3)
+
+        rows = {r["row_index"]: r for r in (await _get(client, t, f"/api/v1/staging/{job['id']}/records?limit=200"))["items"]}
+        dup = rows[4]
+        assert dup["validation_status"] == "CRITICAL_ERROR"
+        assert any(e["error_type"] == "DUPLICATE_KEY" and "same as row 2" in e["message"] for e in dup["validation_errors"])
+        maybe = rows[5]
+        assert maybe["validation_status"] == "WARNING"
+        assert any(e["error_type"] == "POTENTIAL_DUPLICATE" and "row 3" in e["message"] for e in maybe["validation_errors"])
+        assert rows[2]["validation_status"] == rows[3]["validation_status"] == "VALID"  # first occurrences stay clean
+        assert done["quality"]["total"] == 5 and done["quality"]["critical"] == 1

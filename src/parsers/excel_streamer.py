@@ -2,6 +2,7 @@
 
 import datetime
 import math
+import os
 import re
 import zipfile
 from collections.abc import Generator, Iterator
@@ -23,6 +24,9 @@ def _is_empty_cell(val: Any) -> bool:
 
 def _is_empty_row(row: tuple[Any, ...]) -> bool:
     return all(_is_empty_cell(c) for c in row)
+
+
+EXACT_COUNT_LIMIT_BYTES = 20 * 1024 * 1024  # above this, analysis estimates the row count
 
 
 class ExcelStreamParser(BaseDocumentParser):
@@ -197,7 +201,13 @@ class ExcelStreamParser(BaseDocumentParser):
         return self.parse_sync(file_path, file_id, file_name)
 
     def parse_sync(self, file_path: str, file_id: str, file_name: str) -> ParsedDocument:
-        """Parse Excel file into standard ParsedDocument with preview rows."""
+        """Parse Excel file into standard ParsedDocument with preview rows.
+
+        Small files are counted exactly. For a large file the analysis step must not read every row of
+        every sheet (minutes at 1M rows): it reads the preview and takes the row total from the sheet's
+        declared dimension instead.
+        """
+        estimate = os.path.getsize(file_path) > EXACT_COUNT_LIMIT_BYTES
         wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
         tables: list[ParsedTable] = []
         try:
@@ -213,6 +223,10 @@ class ExcelStreamParser(BaseDocumentParser):
                     total_rows += 1
                     if total_rows <= 100:  # Save top 100 preview rows in AST
                         preview_rows.append(self._row_to_dict(row_idx, sheet.title, hdrs, row))
+                    elif estimate:
+                        declared = (sheet.max_row or 0) - 1  # minus the header row
+                        total_rows = max(total_rows, declared)
+                        break
 
                 tables.append(
                     ParsedTable(

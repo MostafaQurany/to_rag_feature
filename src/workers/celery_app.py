@@ -25,6 +25,9 @@ celery_app = Celery("onboarding", broker=settings.redis_url)
 celery_app.conf.update(
     task_acks_late=True,
     task_reject_on_worker_lost=True,
+    # a 1M-row import runs for a long time: bound it instead of letting a stuck job hold the worker forever
+    task_time_limit=settings.task_time_limit_seconds,
+    task_soft_time_limit=int(settings.task_time_limit_seconds * 0.95),
     worker_prefetch_multiplier=1,
     task_default_queue="onboarding",
     broker_connection_retry_on_startup=True,

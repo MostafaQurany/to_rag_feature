@@ -161,13 +161,15 @@ class StagingRecord(Base):
     provenance_pointer: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)  # {file_id, sheet, row, col, page, bbox}
     validation_status: Mapped[str] = mapped_column(String(50), default="VALID")  # VALID, WARNING, CRITICAL_ERROR
     validation_errors: Mapped[list[Any] | None] = mapped_column(JSONB, nullable=True)
+    # hashes written while streaming so duplicates are found by one SQL pass, not by Python dicts that grow
+    business_key_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    fingerprint_hash: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
 
     import_job: Mapped["ImportJob"] = relationship("ImportJob", back_populates="staging_records")
 
     __table_args__ = (
         Index("idx_staging_tenant_job", "tenant_id", "import_job_id"),
-        Index("idx_staging_status", "tenant_id", "validation_status"),
         # filtered, keyset-paginated review lists and per-status counts stay index-only at millions of rows
         Index("idx_staging_job_status_row", "tenant_id", "import_job_id", "validation_status", "row_index"),
         Index("idx_staging_job_row", "tenant_id", "import_job_id", "row_index"),

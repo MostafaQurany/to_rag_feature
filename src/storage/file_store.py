@@ -30,8 +30,8 @@ OOXML_REQUIRED_ENTRY = {
     "docx": "word/document.xml",
 }
 
-MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024  # 50 MB
-MAX_UNCOMPRESSED_BYTES = 500 * 1024 * 1024  # decompression-bomb guard
+MAX_FILE_SIZE_BYTES = settings.max_upload_mb * 1024 * 1024  # MAX_UPLOAD_MB (default 1 GB)
+MAX_UNCOMPRESSED_BYTES = settings.max_uncompressed_mb * 1024 * 1024  # decompression-bomb guard
 MAX_ZIP_ENTRIES = 10_000
 MAX_COMPRESSION_RATIO = 200
 CHUNK_SIZE = 1024 * 1024

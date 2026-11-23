@@ -8,13 +8,16 @@ missing become CRITICAL validation errors for the reviewer to fix.
 """
 
 import asyncio
+import hashlib
 import json
 import logging
+import time
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 from openpyxl.utils import get_column_letter
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.database import tenant_context
@@ -32,7 +35,7 @@ from src.validation.deterministic import (
 
 logger = logging.getLogger(__name__)
 
-BATCH_SIZE = 500
+BATCH_SIZE = 2000
 SPREADSHEET_TYPE = "SPREADSHEET"
 
 
@@ -122,151 +125,167 @@ async def _process(tenant_id: str, job_uuid: uuid.UUID) -> None:
 
         # Re-running a FAILED job must not leave stale rows behind
         await db.execute(delete(StagingRecord).where(StagingRecord.import_job_id == job_uuid))
+        await db.commit()
 
         ref_values = await _load_reference_values(db, tenant_uuid, fields)
 
         parser = ExcelStreamParser(batch_size=BATCH_SIZE)
         local_file = await file_store.materialize(file_row.storage_path)
         with_formulas = await asyncio.to_thread(parser.has_formulas, local_file)
-        headers = await asyncio.to_thread(parser.read_headers, local_file, sheet_name)
-        col_letter = {h: get_column_letter(i + 1) for i, h in enumerate(headers)}
+        # Column letters come from the first streamed row: opening the workbook a second time just to read
+        # the header cost a full shared-string-table load.
+        col_letter: dict[str, str] = {}
         rows_iter = parser.stream_rows(local_file, sheet_name, with_formulas=with_formulas)
 
-        seen_keys: dict[str, int] = {}
-        seen_fingerprints: dict[str, tuple[str, int]] = {}
-        counts = {"total": 0, "valid": 0, "warning": 0, "critical": 0}
+        processed = 0
+        spent = {"parse": 0.0, "prepare": 0.0, "insert": 0.0}
+        pending = asyncio.create_task(asyncio.to_thread(next, rows_iter, None))
+        try:
+            while True:
+                t_a = time.perf_counter()
+                batch = await pending  # parse time not hidden behind the previous batch's work
+                spent["parse"] += time.perf_counter() - t_a
+                if batch is None:
+                    break
+                pending = asyncio.create_task(asyncio.to_thread(next, rows_iter, None))  # next batch parses meanwhile
+                t_b = time.perf_counter()
+                staged: list[dict[str, Any]] = []
+                if not col_letter and batch:
+                    names = [k for k in batch[0] if not k.startswith("_")]
+                    col_letter = {h: get_column_letter(i + 1) for i, h in enumerate(names)}
+                for row in batch:
+                    row_idx = int(row["_row_index"])
+                    sheet = str(row["_sheet"])
+                    source_values = {k: v for k, v in row.items() if not k.startswith("_")}
+                    row_formulas: dict[str, str] = row.get("_formulas") or {}
+                    mapped_raw = {target: source_values.get(src) for src, target in mapping.items()}
 
-        while True:
-            batch = await asyncio.to_thread(next, rows_iter, None)
-            if batch is None:
-                break
-            for row in batch:
-                row_idx = int(row["_row_index"])
-                sheet = str(row["_sheet"])
-                source_values = {k: v for k, v in row.items() if not k.startswith("_")}
-                row_formulas: dict[str, str] = row.get("_formulas") or {}
-                mapped_raw = {target: source_values.get(src) for src, target in mapping.items()}
+                    result = deterministic_validator.validate_row(row_idx, mapped_raw, fields)
+                    errors: list[ValidationErrorDetail] = list(result.errors)
+                    normalized = json_safe(result.normalized_row)
 
-                result = deterministic_validator.validate_row(row_idx, mapped_raw, fields)
-                errors: list[ValidationErrorDetail] = list(result.errors)
-                normalized = json_safe(result.normalized_row)
+                    # Cross-record rule: values must exist in the referenced schema's entities
+                    for sf in fields:
+                        if sf.references_schema and sf.references_field:
+                            value = normalized.get(sf.field_name)
+                            known = ref_values.get((sf.references_schema, sf.references_field), set())
+                            if value is not None and str(value) not in known:
+                                errors.append(
+                                    ValidationErrorDetail(
+                                        row_index=row_idx,
+                                        field_name=sf.field_name,
+                                        rejected_value=value,
+                                        error_type="UNKNOWN_REFERENCE",
+                                        message=(
+                                            f"No {sf.references_schema} with {sf.references_field} "
+                                            f"'{value}' exists."
+                                        ),
+                                        severity="CRITICAL",
+                                    )
+                                )
 
-                if key_fields and all(normalized.get(k) is not None for k in key_fields):
-                    comp = entity_deduplicator.compute_composite_key(normalized, key_fields)
-                    first_row = seen_keys.get(comp)
-                    if first_row is not None:
-                        errors.append(
-                            ValidationErrorDetail(
-                                row_index=row_idx,
-                                field_name=key_fields[0],
-                                rejected_value=normalized.get(key_fields[0]),
-                                error_type="DUPLICATE_KEY",
-                                message=f"Duplicate business key; same as row {first_row}.",
-                                severity="CRITICAL",
-                            )
-                        )
-                    else:
-                        seen_keys[comp] = row_idx
-
-                # Cross-record rule: values must exist in the referenced schema's entities
-                for sf in fields:
-                    if sf.references_schema and sf.references_field:
-                        value = normalized.get(sf.field_name)
-                        known = ref_values.get((sf.references_schema, sf.references_field), set())
-                        if value is not None and str(value) not in known:
+                    # Formula cells: flag never-calculated results instead of guessing them
+                    for header, expression in row_formulas.items():
+                        target = mapping.get(header)
+                        if target and source_values.get(header) is None:
                             errors.append(
                                 ValidationErrorDetail(
                                     row_index=row_idx,
-                                    field_name=sf.field_name,
-                                    rejected_value=value,
-                                    error_type="UNKNOWN_REFERENCE",
-                                    message=(
-                                        f"No {sf.references_schema} with {sf.references_field} "
-                                        f"'{value}' exists."
-                                    ),
+                                    field_name=target,
+                                    rejected_value=expression,
+                                    error_type="FORMULA_NOT_CALCULATED",
+                                    message=f"Formula {expression} has no calculated value in the file.",
                                     severity="CRITICAL",
                                 )
                             )
 
-                # Same values under a different business key: flag for a human, never merge
-                if key_fields:
-                    signal = {
-                        k: v for k, v in normalized.items() if k not in key_fields and v is not None
-                    }
-                    if len(signal) >= 2:
-                        fingerprint = json.dumps(signal, sort_keys=True, default=str)
-                        row_key = "|".join(str(normalized.get(k)) for k in key_fields)
-                        earlier = seen_fingerprints.get(fingerprint)
-                        if earlier is None:
-                            seen_fingerprints[fingerprint] = (row_key, row_idx)
-                        elif earlier[0] != row_key:
-                            errors.append(
-                                ValidationErrorDetail(
-                                    row_index=row_idx,
-                                    field_name=next(iter(signal)),
-                                    rejected_value=None,
-                                    error_type="POTENTIAL_DUPLICATE",
-                                    message=(
-                                        f"All other values match row {earlier[1]} but the key differs; "
-                                        "confirm this is not a duplicate."
-                                    ),
-                                    severity="WARNING",
-                                )
-                            )
+                    # Hashes for the duplicate passes that run in SQL once the rows are stored
+                    key_hash: str | None = None
+                    fingerprint: str | None = None
+                    if key_fields and all(normalized.get(k) is not None for k in key_fields):
+                        key_hash = entity_deduplicator.compute_composite_key(normalized, key_fields)
+                    if key_fields:
+                        signal = {k: v for k, v in normalized.items() if k not in key_fields and v is not None}
+                        if len(signal) >= 2:
+                            fingerprint = hashlib.blake2b(
+                                json.dumps(signal, sort_keys=True, default=str).encode("utf-8"), digest_size=16
+                            ).hexdigest()
 
-                # Formula cells: flag never-calculated results instead of guessing them
-                for header, expression in row_formulas.items():
-                    target = mapping.get(header)
-                    if target and source_values.get(header) is None:
-                        errors.append(
-                            ValidationErrorDetail(
-                                row_index=row_idx,
-                                field_name=target,
-                                rejected_value=expression,
-                                error_type="FORMULA_NOT_CALCULATED",
-                                message=f"Formula {expression} has no calculated value in the file.",
-                                severity="CRITICAL",
-                            )
-                        )
-
-                error_dicts = [e.model_dump(mode="json") for e in errors]
-                status = status_from_errors(error_dicts)
-                counts["total"] += 1
-                counts[
-                    {"VALID": "valid", "WARNING": "warning", "CRITICAL_ERROR": "critical"}[status]
-                ] += 1
-
-                db.add(
-                    StagingRecord(
-                        tenant_id=tenant_uuid,
-                        import_job_id=job_uuid,
-                        schema_id=schema_id,
-                        row_index=row_idx,
-                        raw_payload=json_safe(source_values),
-                        normalized_payload=normalized,
-                        provenance_pointer={
-                            "file_id": str(file_row.id),
-                            "file_name": file_row.file_name,
-                            "sheet": sheet,
-                            "row": row_idx,
-                            "cells": {
-                                target: f"{col_letter.get(src, '?')}{row_idx}"
-                                for src, target in mapping.items()
+                    error_dicts = [e.model_dump(mode="json") for e in errors]
+                    staged.append(
+                        {
+                            "tenant_id": tenant_uuid,
+                            "import_job_id": job_uuid,
+                            "schema_id": schema_id,
+                            "row_index": row_idx,
+                            "raw_payload": json_safe(source_values),
+                            "normalized_payload": normalized,
+                            "provenance_pointer": {
+                                "file_id": str(file_row.id),
+                                "file_name": file_row.file_name,
+                                "sheet": sheet,
+                                "row": row_idx,
+                                "cells": {
+                                    target: f"{col_letter.get(src, '?')}{row_idx}" for src, target in mapping.items()
+                                },
+                                **(
+                                    {"formulas": {mapping[h]: x for h, x in row_formulas.items() if h in mapping}}
+                                    if row_formulas
+                                    else {}
+                                ),
                             },
-                            **(
-                                {"formulas": {mapping[h]: x for h, x in row_formulas.items() if h in mapping}}
-                                if row_formulas
-                                else {}
-                            ),
-                        },
-                        validation_status=status,
-                        validation_errors=error_dicts or None,
+                            "validation_status": status_from_errors(error_dicts),
+                            "validation_errors": error_dicts or None,
+                            "business_key_hash": key_hash,
+                            "fingerprint_hash": fingerprint,
+                        }
                     )
-                )
-            await db.flush()
 
-        if counts["total"] == 0:
+                spent["prepare"] += time.perf_counter() - t_b
+                t_c = time.perf_counter()
+                # One statement per batch (no ORM objects kept), then a checkpoint with progress
+                await _insert_staged(db, staged)
+                processed += len(staged)
+                await db.execute(
+                    text(
+                        "UPDATE import_jobs SET config = COALESCE(config, '{}'::jsonb) "
+                        "|| jsonb_build_object('rows_processed', CAST(:n AS integer)) WHERE id = :j"
+                    ),
+                    {"n": processed, "j": job_uuid},
+                )
+                await db.commit()
+                spent["insert"] += time.perf_counter() - t_c
+        finally:
+            if not pending.done():
+                pending.cancel()  # a failure mid-file must not leave a parse running in the background
+
+        logger.info(
+            "Import job %s: %d rows; seconds spent parsing %.1f, validating/preparing %.1f, inserting %.1f",
+            job_uuid, processed, spent["parse"], spent["prepare"], spent["insert"],
+        )
+        if processed == 0:
             raise PipelineError("No data rows were found in the selected sheet.")
+
+        if key_fields:
+            await _flag_duplicates(db, tenant_uuid, job_uuid, key_fields[0], fields, key_fields)
+            await db.commit()
+
+        by_status = {
+            st: int(n)
+            for st, n in (
+                await db.execute(
+                    select(StagingRecord.validation_status, func.count())
+                    .where(StagingRecord.import_job_id == job_uuid, StagingRecord.tenant_id == tenant_uuid)
+                    .group_by(StagingRecord.validation_status)
+                )
+            ).all()
+        }
+        counts = {
+            "total": processed,
+            "valid": by_status.get("VALID", 0),
+            "warning": by_status.get("WARNING", 0),
+            "critical": by_status.get("CRITICAL_ERROR", 0),
+        }
 
         job = await db.get(ImportJob, job_uuid)
         assert job is not None
@@ -275,7 +294,127 @@ async def _process(tenant_id: str, job_uuid: uuid.UUID) -> None:
             **config,
             "quality": {**counts, "score_percent": score},
             "columns": [f.field_name for f in fields],  # the review table's columns, O(1) to read later
+            "rows_processed": processed,
+            "timing_seconds": {k: round(v, 1) for k, v in spent.items()},  # where the time went
         }
         job.status = "STAGING"
         job.error_message = None
         await db.commit()
+
+
+_STAGING_INSERT = """
+    INSERT INTO staging_records
+        (id, tenant_id, import_job_id, schema_id, row_index, raw_payload, normalized_payload,
+         provenance_pointer, validation_status, validation_errors, business_key_hash, fingerprint_hash,
+         created_at)
+    SELECT id, tenant_id, import_job_id, schema_id, row_index, raw_payload, normalized_payload,
+           provenance_pointer, validation_status, validation_errors, business_key_hash, fingerprint_hash,
+           created_at
+    FROM jsonb_to_recordset(CAST(:batch AS jsonb)) AS t(
+        id uuid, tenant_id uuid, import_job_id uuid, schema_id uuid, row_index integer,
+        raw_payload jsonb, normalized_payload jsonb, provenance_pointer jsonb, validation_status text,
+        validation_errors jsonb, business_key_hash text, fingerprint_hash text, created_at timestamptz)
+"""
+
+
+async def _insert_staged(db: AsyncSession, staged: list[dict[str, Any]]) -> None:
+    """Store a batch with one statement: the rows travel as a single JSON parameter.
+
+    PostgreSQL refuses COPY into tables with row-level security (the tenant-isolation design), and a
+    multi-row INSERT of JSONB values is slow; expanding one JSON array server side is the fast path that
+    still runs through the session's own transaction, so RLS and the checkpoint commit are unchanged.
+    """
+    now = datetime.now(UTC).isoformat()
+    payload = []
+    for r in staged:
+        row = {
+            "id": str(uuid.uuid4()),
+            "tenant_id": str(r["tenant_id"]),
+            "import_job_id": str(r["import_job_id"]),
+            "schema_id": str(r["schema_id"]),
+            "row_index": r["row_index"],
+            "raw_payload": r["raw_payload"],
+            "normalized_payload": r["normalized_payload"],
+            "provenance_pointer": r["provenance_pointer"],
+            "validation_status": r["validation_status"],
+            "business_key_hash": r["business_key_hash"],
+            "fingerprint_hash": r["fingerprint_hash"],
+            "created_at": now,
+        }
+        if r["validation_errors"]:
+            row["validation_errors"] = r["validation_errors"]  # absent key = SQL NULL for a clean row
+        payload.append(row)
+    await db.execute(text(_STAGING_INSERT), {"batch": json.dumps(payload, ensure_ascii=False, default=str)})
+
+
+async def _flag_duplicates(
+    db: AsyncSession,
+    tenant_uuid: uuid.UUID,
+    job_uuid: uuid.UUID,
+    key_field: str,
+    fields: list[SchemaFieldDTO],
+    key_fields: list[str],
+) -> None:
+    """Mark repeated business keys (blocking) and identical-but-differently-keyed rows (warning).
+
+    Runs as two set-based statements over the stored hashes, so memory does not grow with the file.
+    The first row with a key stays clean; every later row with the same key is flagged and names the
+    first row, exactly as the old in-memory pass did.
+    """
+    params = {"t": tenant_uuid, "j": job_uuid, "kf": key_field}
+    await db.execute(
+        text(
+            """
+            WITH ranked AS (
+                SELECT id, row_index,
+                       min(row_index) OVER (PARTITION BY business_key_hash) AS first_row,
+                       row_number() OVER (PARTITION BY business_key_hash ORDER BY row_index) AS rn
+                FROM staging_records
+                WHERE tenant_id = :t AND import_job_id = :j AND business_key_hash IS NOT NULL
+            )
+            UPDATE staging_records s SET
+                validation_status = 'CRITICAL_ERROR',
+                validation_errors = (CASE WHEN jsonb_typeof(s.validation_errors) = 'array' THEN s.validation_errors ELSE '[]'::jsonb END) || jsonb_build_array(
+                    jsonb_build_object(
+                        'row_index', r.row_index,
+                        'field_name', CAST(:kf AS text),
+                        'rejected_value', s.normalized_payload -> CAST(:kf AS text),
+                        'error_type', 'DUPLICATE_KEY',
+                        'message', 'Duplicate business key; same as row ' || r.first_row || '.',
+                        'severity', 'CRITICAL'))
+            FROM ranked r WHERE s.id = r.id AND r.rn > 1
+            """
+        ),
+        params,
+    )
+    non_key = [f.field_name for f in fields if f.field_name not in key_fields]
+    await db.execute(
+        text(
+            """
+            WITH ranked AS (
+                SELECT id, row_index, business_key_hash,
+                       first_value(row_index) OVER w AS first_row,
+                       first_value(business_key_hash) OVER w AS first_key,
+                       row_number() OVER w AS rn
+                FROM staging_records
+                WHERE tenant_id = :t AND import_job_id = :j AND fingerprint_hash IS NOT NULL
+                WINDOW w AS (PARTITION BY fingerprint_hash ORDER BY row_index)
+            )
+            UPDATE staging_records s SET
+                validation_status = CASE WHEN s.validation_status = 'CRITICAL_ERROR'
+                                         THEN s.validation_status ELSE 'WARNING' END,
+                validation_errors = (CASE WHEN jsonb_typeof(s.validation_errors) = 'array' THEN s.validation_errors ELSE '[]'::jsonb END) || jsonb_build_array(
+                    jsonb_build_object(
+                        'row_index', r.row_index,
+                        'field_name', CAST(:fp AS text),
+                        'rejected_value', NULL,
+                        'error_type', 'POTENTIAL_DUPLICATE',
+                        'message', 'All other values match row ' || r.first_row
+                                   || ' but the key differs; confirm this is not a duplicate.',
+                        'severity', 'WARNING'))
+            FROM ranked r
+            WHERE s.id = r.id AND r.rn > 1 AND r.business_key_hash IS DISTINCT FROM r.first_key
+            """
+        ),
+        {**params, "fp": non_key[0] if non_key else key_field},
+    )
