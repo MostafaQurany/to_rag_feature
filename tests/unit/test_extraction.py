@@ -216,3 +216,54 @@ def test_bilingual_headers_map_and_ambiguity_is_limited_to_the_schema():
         ["Balance"], ["outstanding_balance", "account_balance", "customer_id"]
     )[0]
     assert loan.is_ambiguous and loan.ambiguity_options == ["outstanding_balance", "account_balance"]
+
+
+def test_field_inference_from_sample_values():
+    from src.schemas.inference import infer_type, slug_field_name
+
+    assert infer_type(["10", "25", "-3"]) == ("INTEGER", None, None)
+    assert infer_type(["10.50", "3"]) == ("NUMERIC", 18, 4)
+    assert infer_type(["2026-01-05", "2026-02-01"]) == ("DATE", None, None)
+    assert infer_type(["yes", "no"]) == ("BOOLEAN", None, None)
+    assert infer_type(["0123456789", "0100000001"])[0] == "STRING"  # leading zeros: a code, not a number
+    assert infer_type(["10", "abc"])[0] == "STRING"
+    assert infer_type([])[0] == "STRING"
+
+    taken = {"amount"}
+    assert slug_field_name("Principal (EGP)", taken, 1) == "principal_egp"
+    assert slug_field_name("Amount", taken, 2) == "amount_2"
+    assert slug_field_name("الاسم", taken, 3) == "column_3"
+    assert slug_field_name("1st Payment", set(), 1) == "f_1st_payment"
+
+
+def test_ai_fills_only_unmatched_columns_with_real_unused_fields():
+    import asyncio
+    import json
+
+    from src.core.llm_provider import MockLLMProvider
+    from src.schemas.mapping_engine import SchemaMappingEngine
+
+    llm = MockLLMProvider(
+        json.dumps(
+            {
+                "mappings": [
+                    {"source_column": "Loan Ref", "target_field": "contract_number"},
+                    {"source_column": "Principal EGP", "target_field": "contract_number"},  # already used
+                    {"source_column": "Tenor Months", "target_field": "made_up_field"},  # not a field
+                    {"source_column": "Notes", "target_field": "none"},
+                ]
+            }
+        )
+    )
+    fields = ["contract_number", "phone", "finance_amount"]
+    payload = asyncio.run(
+        SchemaMappingEngine(llm).suggest_mappings(
+            "sid", "Loans", ["Phone", "Loan Ref", "Principal EGP", "Tenor Months", "Notes"], fields
+        )
+    )
+    by = {m.source_column: m for m in payload.mappings}
+    assert by["Phone"].target_field == "phone" and by["Phone"].confidence == 1.0  # dictionary wins
+    assert by["Loan Ref"].target_field == "contract_number" and by["Loan Ref"].confidence == 0.7
+    assert by["Principal EGP"].target_field is None  # duplicate target rejected
+    assert by["Tenor Months"].target_field is None  # invented field rejected
+    assert by["Notes"].target_field is None

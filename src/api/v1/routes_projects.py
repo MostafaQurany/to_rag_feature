@@ -228,6 +228,30 @@ async def upload_file_to_quarantine(
     )
 
 
+@router.delete("/jobs/{job_id}/files/{file_id}", status_code=status.HTTP_200_OK)
+async def remove_file_from_job(
+    job_id: str,
+    file_id: str,
+    current_user: TokenData = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Remove an uploaded file from a job that has not been processed yet (wrong file picked)."""
+    job = await _load_job(db, current_user, job_id)
+    if job.status not in ("QUEUED", "FAILED"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Job is '{job.status}'; files can only be removed before processing.",
+        )
+    target = next((f for f in job.files if str(f.id) == file_id), None)
+    if target is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found in this job.")
+    storage_path = target.storage_path
+    await db.delete(target)
+    await db.commit()
+    await file_store.delete(storage_path)
+    return {"status": "removed"}
+
+
 class SheetAnalysis(BaseModel):
     sheet_name: str
     headers: list[str]

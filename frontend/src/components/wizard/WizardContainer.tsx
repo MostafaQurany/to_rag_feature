@@ -15,9 +15,16 @@ import {
   restoreRecord,
   rollbackJob,
   suggestMapping,
+  deleteKnowledgeFile,
+  extendSchema,
+  removeJobFile,
+  schemaFromFile,
+  suggestSchema,
+  type NewColumn,
   uploadDocument,
   uploadFile,
   type ApprovalResult,
+  type JobFile,
   type KnowledgeFile,
   type ImportJob,
   type JobAnalysis,
@@ -28,11 +35,23 @@ import { useSession } from '@/lib/session';
 import Step1Setup from './Step1Setup';
 import Step2Upload from './Step2Upload';
 import Step3Analyze from './Step3Analyze';
-import Step4Mapping from './Step4Mapping';
+import Step4Mapping, { NEW_FIELD } from './Step4Mapping';
 import Step5Validate from './Step5Validate';
 import Step6Preview from './Step6Preview';
 import Step7Approve from './Step7Approve';
 import Step8Complete from './Step8Complete';
+
+/** A sheet's columns with the sample values the server uses to infer a type for new fields. */
+function columnsOf(sheet: { headers: string[]; preview_rows: Record<string, unknown>[] }): NewColumn[] {
+  return sheet.headers.map((h) => ({
+    source_column: h,
+    sample_values: sheet.preview_rows
+      .map((r) => r[h])
+      .filter((v) => v !== null && v !== undefined && v !== '')
+      .map(String)
+      .slice(0, 20),
+  }));
+}
 
 const WIZARD_STEPS = [
   { id: 1, title: 'Setup', description: 'Name the import and choose its strategy' },
@@ -143,8 +162,8 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
   };
 
   const loadSuggestions = useCallback(
-    async (schema: string, headers: string[]) => {
-      const res = await suggestMapping(schema, headers);
+    async (schema: string, headers: string[], sampleRows: Record<string, unknown>[] = []) => {
+      const res = await suggestMapping(schema, headers, sampleRows);
       const next: Record<string, string> = {};
       const conf: Record<string, number> = {};
       const amb: Record<string, string[]> = {};
@@ -153,6 +172,8 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
         if (m.target_field) {
           next[m.source_column] = m.target_field;
           conf[m.source_column] = m.confidence;
+        } else if (!m.is_ambiguous) {
+          next[m.source_column] = NEW_FIELD; // no matching field: create one unless the user opts out
         }
       }
       setMapping(next);
@@ -201,19 +222,41 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
         goto(3);
       } else if (step === 3) {
         if (!currentSheet) throw new ApiError(0, 'No sheet found in the file.');
-        const list = schemas.length ? schemas : await listSchemas();
+        let list = schemas.length ? schemas : await listSchemas();
+        const rows = currentSheet.preview_rows;
+        let chosen = schemaId;
+        if (!chosen) {
+          if (list.length === 0) {
+            // no schema yet: build one from the file's own columns
+            const created = await schemaFromFile(title.trim() || job?.title || 'Imported data', columnsOf(currentSheet));
+            list = [created];
+            chosen = created.id;
+          } else if (list.length > 1) {
+            const ranked = await suggestSchema(currentSheet.headers, rows);
+            chosen = ranked[0]?.schema_id ?? list[0].id;
+          } else {
+            chosen = list[0].id;
+          }
+        }
         setSchemas(list);
-        const chosen = schemaId || list[0]?.id || '';
-        if (!chosen) throw new ApiError(0, 'No schema is defined for this company yet.');
         setSchemaId(chosen);
-        await loadSuggestions(chosen, currentSheet.headers);
+        await loadSuggestions(chosen, currentSheet.headers, rows);
         goto(4);
       } else if (step === 4) {
-        if (!job || !schemaId) return;
+        if (!job || !schemaId || !currentSheet) return;
         if (unmappedRequired.length) {
           throw new ApiError(0, `Map the required fields first: ${unmappedRequired.join(', ')}`);
         }
-        await processJob(job.id, { schema_id: schemaId, mapping, sheet_name: currentSheet?.sheet_name ?? null });
+        // columns with no matching field: add the fields to the schema, then map to them
+        const finalMapping = { ...mapping };
+        const newCols = currentSheet.headers.filter((h) => finalMapping[h] === NEW_FIELD);
+        if (newCols.length) {
+          const wanted = columnsOf(currentSheet).filter((c) => newCols.includes(c.source_column));
+          for (const f of await extendSchema(schemaId, wanted)) finalMapping[f.source_column] = f.field_name;
+          setMapping(finalMapping);
+          setSchemas(await listSchemas());
+        }
+        await processJob(job.id, { schema_id: schemaId, mapping: finalMapping, sheet_name: currentSheet.sheet_name });
         let status = 'QUEUED';
         for (let i = 0; i < POLL_MAX; i++) {
           const j = await refreshJob(job.id);
@@ -246,6 +289,20 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
           throw err;
         }
       }
+    });
+
+  const onRemoveFile = (file: JobFile) =>
+    run(async () => {
+      if (!job) return;
+      await removeJobFile(job.id, file.id);
+      setAnalysis(null);
+      await refreshJob(job.id);
+    });
+
+  const onRemoveDocument = (doc: KnowledgeFile) =>
+    run(async () => {
+      await deleteKnowledgeFile(doc.id);
+      setIndexedDocs((prev) => prev.filter((d) => d.id !== doc.id));
     });
 
   /** pdf/docx -> document; xlsx -> spreadsheet. A PDF is also recognised by its signature. */
@@ -326,7 +383,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
   const onSchemaChange = (id: string) =>
     run(async () => {
       setSchemaId(id);
-      if (currentSheet) await loadSuggestions(id, currentSheet.headers);
+      if (currentSheet) await loadSuggestions(id, currentSheet.headers, currentSheet.preview_rows);
     });
 
   const canContinue =
@@ -399,7 +456,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
             />
           )}
           {step === 2 && (
-            <Step2Upload files={job?.files ?? []} documents={indexedDocs} extraJobs={extraJobs} onUpload={onUpload} disabled={busy || !job} />
+            <Step2Upload files={job?.files ?? []} documents={indexedDocs} extraJobs={extraJobs} onUpload={onUpload} onRemoveFile={onRemoveFile} onRemoveDocument={onRemoveDocument} disabled={busy || !job} />
           )}
           {step === 3 && analysis && (
             <Step3Analyze analysis={analysis} sheetName={currentSheet?.sheet_name ?? ''} onSheetChange={setSheetName} />

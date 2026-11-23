@@ -1,0 +1,96 @@
+"""Columns with no schema field get fields created automatically; a wrongly added file can be removed."""
+
+import io
+import uuid
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from openpyxl import Workbook
+
+from src.main import app
+
+
+async def _register(client: AsyncClient) -> dict[str, str]:
+    slug = f"af-{uuid.uuid4().hex[:8]}"
+    res = await client.post(
+        "/api/v1/auth/register-tenant",
+        json={
+            "company_name": slug,
+            "slug": slug,
+            "admin_name": "Admin",
+            "admin_email": f"a@{slug}.com",
+            "admin_password": "SecurePassword123!",
+        },
+    )
+    assert res.status_code == 201, res.text
+    return {"Authorization": f"Bearer {res.json()['access_token']}"}
+
+
+@pytest.mark.asyncio
+async def test_extend_schema_and_create_schema_from_file() -> None:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        h = await _register(client)
+        base = await client.post(
+            "/api/v1/schemas",
+            json={"name": "Cust", "fields": [{"field_name": "customer_id", "data_type": "STRING"}]},
+            headers=h,
+        )
+        sid = base.json()["id"]
+        res = await client.post(
+            f"/api/v1/schemas/{sid}/extend",
+            json={
+                "columns": [
+                    {"source_column": "Principal (EGP)", "sample_values": ["100.50", "20"]},
+                    {"source_column": "Customer Id", "sample_values": ["a"]},
+                    {"source_column": "الاسم", "sample_values": ["ليلى"]},
+                ]
+            },
+            headers=h,
+        )
+        assert res.status_code == 201, res.text
+        made = {c["source_column"]: c for c in res.json()}
+        assert made["Principal (EGP)"]["field_name"] == "principal_egp"
+        assert made["Principal (EGP)"]["data_type"] == "NUMERIC"
+        assert made["Customer Id"]["field_name"] == "customer_id_2"  # no clash with the existing field
+        assert made["الاسم"]["field_name"] == "column_3"
+        listed = {s["id"]: s for s in (await client.get("/api/v1/schemas", headers=h)).json()}
+        assert {f["field_name"] for f in listed[sid]["fields"]} >= {"customer_id", "principal_egp", "column_3"}
+        assert all(not f["is_required"] for f in listed[sid]["fields"] if f["field_name"] != "customer_id")
+
+        scratch = await client.post(
+            "/api/v1/schemas/from-file",
+            json={"name": "Loans file", "columns": [{"source_column": "Loan Ref", "sample_values": ["L1"]}]},
+            headers=h,
+        )
+        assert scratch.status_code == 201, scratch.text
+        assert [f["field_name"] for f in scratch.json()["fields"]] == ["loan_ref"]
+
+        ranked = await client.post(
+            "/api/v1/schemas/suggest-schema",
+            json={"source_headers": ["Loan Ref", "Customer ID"]},
+            headers=h,
+        )
+        assert ranked.status_code == 200 and len(ranked.json()) == 2  # Cust (extended in place) and Loans file
+
+
+@pytest.mark.asyncio
+async def test_wrongly_added_file_can_be_removed_before_processing() -> None:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        h = await _register(client)
+        job = (await client.post("/api/v1/projects/jobs", json={"title": "t", "import_mode": "DELTA"}, headers=h)).json()
+        wb = Workbook()
+        wb.active.append(["a", "b"])
+        buf = io.BytesIO()
+        wb.save(buf)
+        up = await client.post(
+            f"/api/v1/projects/jobs/{job['id']}/upload",
+            files={"file": ("x.xlsx", buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+            headers=h,
+        )
+        assert up.status_code == 201, up.text
+        gone = await client.delete(f"/api/v1/projects/jobs/{job['id']}/files/{up.json()['id']}", headers=h)
+        assert gone.status_code == 200
+        after = (await client.get(f"/api/v1/projects/jobs/{job['id']}", headers=h)).json()
+        assert after["files"] == []
+        again = await client.delete(f"/api/v1/projects/jobs/{job['id']}/files/{up.json()['id']}", headers=h)
+        assert again.status_code == 404

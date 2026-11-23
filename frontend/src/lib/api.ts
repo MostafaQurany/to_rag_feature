@@ -197,6 +197,9 @@ export const createJob = (title: string, import_mode: string) =>
 export const listJobs = () => apiFetch<ImportJob[]>('/projects/jobs');
 export const getJob = (id: string) => apiFetch<ImportJob>(`/projects/jobs/${id}`);
 
+export const removeJobFile = (jobId: string, fileId: string) =>
+  apiFetch<{ status: string }>(`/projects/jobs/${jobId}/files/${fileId}`, { method: 'DELETE' });
+
 export function uploadFile(jobId: string, file: File) {
   const form = new FormData();
   form.append('file', file);
@@ -266,11 +269,43 @@ export interface MappingCandidate {
   reasoning: string;
 }
 
-export const suggestMapping = (schema_id: string, source_headers: string[]) =>
+export const suggestMapping = (
+  schema_id: string,
+  source_headers: string[],
+  sample_rows: Record<string, unknown>[] = [],
+) =>
   apiFetch<{ mappings: MappingCandidate[]; requires_user_disambiguation: boolean }>(
     '/schemas/suggest-mapping',
-    { method: 'POST', body: JSON.stringify({ schema_id, source_headers }) },
+    { method: 'POST', body: JSON.stringify({ schema_id, source_headers, sample_rows }) },
   );
+
+export interface SchemaMatch {
+  schema_id: string;
+  schema_name: string;
+  matched_fields: number;
+  required_missing: string[];
+  score: number;
+}
+
+export const suggestSchema = (source_headers: string[], sample_rows: Record<string, unknown>[] = []) =>
+  apiFetch<SchemaMatch[]>('/schemas/suggest-schema', {
+    method: 'POST',
+    body: JSON.stringify({ source_headers, sample_rows }),
+  });
+
+export interface NewColumn {
+  source_column: string;
+  sample_values: string[];
+}
+
+export const extendSchema = (schemaId: string, columns: NewColumn[]) =>
+  apiFetch<{ source_column: string; field_name: string; data_type: string }[]>(
+    `/schemas/${schemaId}/extend`,
+    { method: 'POST', body: JSON.stringify({ columns }) },
+  );
+
+export const schemaFromFile = (name: string, columns: NewColumn[]) =>
+  apiFetch<SchemaInfo>('/schemas/from-file', { method: 'POST', body: JSON.stringify({ name, columns }) });
 
 /* ---------- Staging & approval ---------- */
 

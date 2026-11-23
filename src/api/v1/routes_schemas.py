@@ -14,6 +14,7 @@ from sqlalchemy.orm import selectinload
 from src.api.v1.utils import parse_uuid
 from src.core.database import get_db_session
 from src.core.security import TokenData, get_current_user, require_roles
+from src.schemas.inference import infer_type, slug_field_name
 from src.schemas.mapping_engine import MappingSuggestionPayload, mapping_engine
 from src.schemas.registry import schema_registry
 from src.storage.models import SchemaDefinition, SchemaField
@@ -24,6 +25,28 @@ router = APIRouter(prefix="/schemas", tags=["Schema & Mapping Studio"])
 class SuggestMappingRequest(BaseModel):
     schema_id: str
     source_headers: list[str]
+    sample_rows: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
+
+
+class SuggestSchemaRequest(BaseModel):
+    source_headers: list[str] = Field(min_length=1)
+    sample_rows: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
+
+
+class SchemaMatch(BaseModel):
+    schema_id: str
+    schema_name: str
+    matched_fields: int
+    required_missing: list[str]
+    score: float
+
+
+def _samples(headers: list[str], rows: list[dict[str, Any]]) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for h in headers:
+        vals = [str(r[h])[:40] for r in rows if r.get(h) not in (None, "")]
+        out[h] = vals[:3]
+    return out
 
 
 class SchemaFieldSummary(BaseModel):
@@ -111,8 +134,48 @@ async def suggest_field_mapping(
         schema_name=schema_def.name,
         source_headers=req.source_headers,
         target_fields=target_field_names,
+        field_info={
+            f.field_name: f"{f.data_type}{', required' if f.is_required else ''}" for f in schema_def.fields
+        },
+        samples=_samples(req.source_headers, req.sample_rows),
     )
     return suggestions
+
+
+@router.post("/suggest-schema", response_model=list[SchemaMatch])
+async def suggest_schema(
+    req: SuggestSchemaRequest,
+    current_user: TokenData = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Rank this tenant's schemas by how well they fit the file's headers (deterministic, best first)."""
+    res = await db.execute(
+        select(SchemaDefinition)
+        .options(selectinload(SchemaDefinition.fields))
+        .where(SchemaDefinition.tenant_id == uuid.UUID(current_user.tenant_id))
+    )
+    ranked: list[SchemaMatch] = []
+    for schema_def in res.scalars().all():
+        names = [f.field_name for f in schema_def.fields]
+        hits = {
+            c.target_field
+            for c in mapping_engine.match_columns_heuristic(req.source_headers, names)
+            if c.target_field
+        }
+        required = [f.field_name for f in schema_def.fields if f.is_required]
+        missing = [r for r in required if r not in hits]
+        coverage = len(hits) / max(len(req.source_headers), 1)
+        req_ratio = (len(required) - len(missing)) / len(required) if required else 1.0
+        ranked.append(
+            SchemaMatch(
+                schema_id=str(schema_def.id),
+                schema_name=schema_def.name,
+                matched_fields=len(hits),
+                required_missing=missing,
+                score=round(coverage + 0.5 * req_ratio, 3),
+            )
+        )
+    return sorted(ranked, key=lambda m: m.score, reverse=True)
 
 
 VALID_DATA_TYPES = {"STRING", "NUMERIC", "INTEGER", "DATE", "BOOLEAN"}
@@ -219,4 +282,84 @@ async def create_schema(
             )
             for f in created.fields
         ],
+    )
+
+
+class NewColumn(BaseModel):
+    source_column: str = Field(min_length=1, max_length=255)
+    sample_values: list[str] = Field(default_factory=list, max_length=50)
+
+
+class ExtendSchemaRequest(BaseModel):
+    columns: list[NewColumn] = Field(min_length=1, max_length=200)
+
+
+class CreatedField(BaseModel):
+    source_column: str
+    field_name: str
+    data_type: str
+
+
+class SchemaFromFileRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    columns: list[NewColumn] = Field(min_length=1, max_length=200)
+
+
+def _fields_for(columns: list[NewColumn], taken: set[str]) -> list[tuple[NewColumn, SchemaFieldInput]]:
+    out: list[tuple[NewColumn, SchemaFieldInput]] = []
+    for position, col in enumerate(columns, start=1):
+        name = slug_field_name(col.source_column, taken, position)
+        taken.add(name)
+        dtype, precision, scale = infer_type(col.sample_values)
+        out.append((col, SchemaFieldInput(field_name=name, data_type=dtype, precision=precision, scale=scale)))
+    return out
+
+
+@router.post("/{schema_id}/extend", response_model=list[CreatedField], status_code=status.HTTP_201_CREATED)
+async def extend_schema(
+    schema_id: str,
+    req: ExtendSchemaRequest,
+    current_user: TokenData = Depends(require_roles("ADMIN")),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Append optional fields for spreadsheet columns the schema lacks (names and types inferred).
+
+    Fields are added to the same schema (never required, never keys), so existing records and their
+    versions stay linked; older records simply have no value for the new fields.
+    """
+    schema_def = (
+        await db.execute(
+            select(SchemaDefinition)
+            .options(selectinload(SchemaDefinition.fields))
+            .where(
+                SchemaDefinition.id == parse_uuid(schema_id, "schema_id"),
+                SchemaDefinition.tenant_id == uuid.UUID(current_user.tenant_id),
+            )
+        )
+    ).scalar_one_or_none()
+    if not schema_def:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Schema definition not found.")
+    taken = {f.field_name for f in schema_def.fields}
+    created: list[CreatedField] = []
+    for col, field in _fields_for(req.columns, taken):
+        db.add(SchemaField(schema_id=schema_def.id, **field.model_dump()))
+        created.append(
+            CreatedField(source_column=col.source_column, field_name=field.field_name, data_type=field.data_type)
+        )
+    await db.commit()
+    return created
+
+
+@router.post("/from-file", response_model=SchemaResponse, status_code=status.HTTP_201_CREATED)
+async def schema_from_file(
+    req: SchemaFromFileRequest,
+    current_user: TokenData = Depends(require_roles("ADMIN")),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Create a schema from a spreadsheet's columns (no key, nothing required) when none fits."""
+    fields = [f for _, f in _fields_for(req.columns, set())]
+    return await create_schema(
+        CreateSchemaRequest(name=req.name, description="Created from an imported file", fields=fields),
+        current_user,
+        db,
     )

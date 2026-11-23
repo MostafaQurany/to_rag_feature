@@ -3,6 +3,11 @@
 import React from 'react';
 import type { SchemaField, SchemaInfo } from '@/lib/api';
 
+
+
+/** Mapping value meaning: add a schema field for this column when processing starts. */
+export const NEW_FIELD = '__new__';
+
 export default function Step4Mapping({
   schemas,
   schemaId,
@@ -89,6 +94,7 @@ export default function Step4Mapping({
                       className="px-2 py-1 border border-gray-300 rounded-lg"
                     >
                       <option value="">(ignore column)</option>
+                      <option value={NEW_FIELD}>＋ create a new field automatically</option>
                       {targetFields.map((f) => {
                         const takenBy = Object.entries(mapping).find(([src, t]) => t === f.field_name && src !== h);
                         return (
@@ -104,6 +110,8 @@ export default function Step4Mapping({
                   <td className="px-3 py-2 text-gray-500">
                     {ambiguous[h] && !resolved.has(h)
                       ? `could be: ${ambiguous[h].join(', ')}`
+                      : target === NEW_FIELD
+                      ? 'no matching field: one will be created (type inferred from the values)'
                       : conf !== undefined
                       ? `${Math.round(conf * 100)}%`
                       : target
@@ -116,7 +124,10 @@ export default function Step4Mapping({
           </tbody>
         </table>
       </div>
-      <p className="text-[11px] text-gray-400">* required field. Unmapped columns are kept as raw source values only.</p>
+      <p className="text-[11px] text-gray-400">
+        * required field. Columns with no matching field get a new one automatically; choose “ignore column” to
+        leave a column out (kept as raw source values only).
+      </p>
     </div>
   );
 }

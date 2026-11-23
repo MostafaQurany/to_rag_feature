@@ -14,12 +14,16 @@ export default function Step2Upload({
   documents,
   extraJobs,
   onUpload,
+  onRemoveFile,
+  onRemoveDocument,
   disabled,
 }: {
   files: JobFile[];
   documents: KnowledgeFile[];
   extraJobs: { id: string; title: string }[];
   onUpload: (files: File[]) => void;
+  onRemoveFile: (file: JobFile) => void;
+  onRemoveDocument: (doc: KnowledgeFile) => void;
   disabled: boolean;
 }) {
   const [dragOver, setDragOver] = useState(false);
@@ -76,7 +80,19 @@ export default function Step2Upload({
           {documents.map((d) => (
             <div key={d.id} className="flex justify-between">
               <span className="font-semibold text-gray-800">{d.file_name}</span>
-              <span className="text-xs text-gray-600">{d.chunks} chunks indexed (not published)</span>
+              <span className="flex items-center gap-3 text-xs text-gray-600">
+                {d.chunks} chunks indexed (not published)
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => onRemoveDocument(d)}
+                  aria-label={`Remove ${d.file_name}`}
+                  title="Remove this file"
+                  className="px-2 py-0.5 rounded border border-red-200 text-red-700 hover:bg-red-50 disabled:opacity-40"
+                >
+                  ✕ Remove
+                </button>
+              </span>
             </div>
           ))}
           <p className="text-xs text-gray-600">
@@ -112,9 +128,21 @@ export default function Step2Upload({
                 <div className="font-semibold text-gray-800">{f.file_name}</div>
                 <div className="text-[11px] text-gray-400 font-mono truncate max-w-xl">sha256 {f.sha256_hash}</div>
               </div>
-              <div className="text-right text-xs text-gray-500">
-                <div>{formatSize(f.file_size_bytes)}</div>
-                <div className="font-semibold text-emerald-700">{f.quarantine_status}</div>
+              <div className="flex items-center gap-4">
+                <div className="text-right text-xs text-gray-500">
+                  <div>{formatSize(f.file_size_bytes)}</div>
+                  <div className="font-semibold text-emerald-700">{f.quarantine_status}</div>
+                </div>
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => onRemoveFile(f)}
+                  aria-label={`Remove ${f.file_name}`}
+                  title="Remove this file"
+                  className="px-2 py-1 rounded border border-red-200 text-xs text-red-700 hover:bg-red-50 disabled:opacity-40"
+                >
+                  ✕ Remove
+                </button>
               </div>
             </div>
           ))}

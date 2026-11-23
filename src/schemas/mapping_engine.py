@@ -1,5 +1,7 @@
 """Schema Mapping Engine: Matches source file headers to target schema fields."""
 
+import asyncio
+import json
 import re
 
 from pydantic import BaseModel, Field
@@ -23,6 +25,9 @@ class MappingSuggestionPayload(BaseModel):
     overall_confidence: float
     requires_user_disambiguation: bool
 
+
+# The wizard must not wait on a slow model: past this the dictionary result is used as is.
+AI_MAPPING_TIMEOUT_SECONDS = 25.0
 
 # Canonical normalization map for Arabic & English business terms
 CANONICAL_SYNONYMS: dict[str, list[str]] = {
@@ -133,15 +138,95 @@ class SchemaMappingEngine:
 
         return results
 
+    async def _ai_fill(
+        self,
+        candidates: list[ColumnMappingCandidate],
+        target_fields: list[str],
+        field_info: dict[str, str],
+        samples: dict[str, list[str]],
+    ) -> None:
+        """Let the LLM propose a target for headers the dictionary could not place.
+
+        The model only chooses among this schema's real field names (enforced by a JSON-schema enum and
+        re-checked here), never reuses a field another column already took, and its picks are marked
+        with lower confidence so the reviewer still sees them as suggestions, not facts.
+        """
+        open_cols = [c for c in candidates if c.target_field is None and not c.is_ambiguous]
+        taken = {c.target_field for c in candidates if c.target_field}
+        free = [f for f in target_fields if f not in taken]
+        if not open_cols or not free:
+            return
+        listing = "\n".join(
+            f"- {c.source_column}: sample values {samples.get(c.source_column, [])[:3]}" for c in open_cols
+        )
+        fields = "\n".join(f"- {f} ({field_info.get(f, '')})" for f in free)
+        prompt = f"""Match spreadsheet columns to the fields of a target schema. Headers may be English, Arabic or abbreviations.
+
+Target fields (use these exact names):
+{fields}
+
+Spreadsheet columns with example values:
+{listing}
+
+Rules:
+- Pick a target field only when the header and the example values clearly mean that field. Otherwise answer "none".
+- Each target field can be used for at most one column.
+- An identifier column (id, key, ref, code, number) is not a person or company name, and a name is not an identifier. Look at the example values.
+- Never invent field names."""
+        schema = {
+            "type": "object",
+            "properties": {
+                "mappings": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "source_column": {"type": "string", "enum": [c.source_column for c in open_cols]},
+                            "target_field": {"type": "string", "enum": [*free, "none"]},
+                        },
+                        "required": ["source_column", "target_field"],
+                    },
+                }
+            },
+            "required": ["mappings"],
+        }
+        try:
+            resp = await asyncio.wait_for(
+                self.llm.generate(
+                    prompt=prompt,
+                    system_prompt="You output only a JSON object matching the schema.",
+                    json_schema=schema,
+                    temperature=0.0,
+                ),
+                timeout=AI_MAPPING_TIMEOUT_SECONDS,
+            )
+            picks = json.loads(resp.content).get("mappings", [])
+        except Exception:  # LLM slow, unavailable or malformed: keep the dictionary result
+            return
+        by_col = {c.source_column: c for c in open_cols}
+        used: set[str] = set()
+        for pick in picks if isinstance(picks, list) else []:
+            col = by_col.get(pick.get("source_column", "")) if isinstance(pick, dict) else None
+            target = pick.get("target_field") if isinstance(pick, dict) else None
+            if col is None or col.target_field or target not in free or target in used:
+                continue
+            col.target_field = target
+            col.confidence = 0.7
+            col.reasoning = "AI suggestion from header and sample values; please review."
+            used.add(target)
+
     async def suggest_mappings(
         self,
         schema_id: str,
         schema_name: str,
         source_headers: list[str],
         target_fields: list[str],
+        field_info: dict[str, str] | None = None,
+        samples: dict[str, list[str]] | None = None,
     ) -> MappingSuggestionPayload:
         """Produce mapping suggestions with confidence scores and ambiguity alerts."""
         candidates = self.match_columns_heuristic(source_headers, target_fields)
+        await self._ai_fill(candidates, target_fields, field_info or {}, samples or {})
         ambiguous_found = any(c.is_ambiguous or c.confidence < 0.7 for c in candidates)
         avg_conf = (
             sum(c.confidence for c in candidates) / len(candidates) if candidates else 0.0
