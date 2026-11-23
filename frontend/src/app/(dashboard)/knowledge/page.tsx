@@ -10,6 +10,7 @@ import {
   queryKnowledge,
   unpublishFile,
   uploadDocument,
+  indexFile,
   type Citation,
   type KnowledgeFile,
 } from '@/lib/api';
@@ -180,13 +181,23 @@ export default function KnowledgePage() {
                     </span>
                   </span>
                   <span className="flex gap-3">
-                    <button
-                      disabled={docBusy || f.chunks === 0}
-                      onClick={() => docAction(() => (live ? unpublishFile(f.id) : publishFile(f.id)))}
-                      className="text-blue-700 hover:underline disabled:opacity-40"
-                    >
-                      {live ? 'revoke' : 'publish'}
-                    </button>
+                    {f.chunks === 0 ? (
+                      <button
+                        disabled={docBusy}
+                        onClick={() => docAction(() => indexFile(f.id))}
+                        className="text-amber-700 hover:underline disabled:opacity-40"
+                      >
+                        index failed - retry
+                      </button>
+                    ) : (
+                      <button
+                        disabled={docBusy}
+                        onClick={() => docAction(() => (live ? unpublishFile(f.id) : publishFile(f.id)))}
+                        className="text-blue-700 hover:underline disabled:opacity-40"
+                      >
+                        {live ? 'revoke' : 'publish'}
+                      </button>
+                    )}
                     {isAdmin && (
                       <button
                         disabled={docBusy}

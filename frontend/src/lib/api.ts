@@ -469,7 +469,14 @@ export const deleteKnowledgeFile = (id: string) =>
 export async function uploadDocument(file: File): Promise<KnowledgeFile> {
   const job = await createJob(`Document: ${file.name}`, 'DELTA');
   const stored = await uploadFile(job.id, file);
-  await indexFile(stored.id);
+  try {
+    await indexFile(stored.id);
+  } catch (err) {
+    // keep the stored file: the Knowledge page offers "index failed - retry" for it
+    throw err instanceof ApiError
+      ? new ApiError(err.status, `Stored ${file.name} but indexing failed: ${err.message}. Retry it from the Knowledge page.`)
+      : err;
+  }
   const all = await listKnowledgeFiles();
   const found = all.find((f) => f.id === stored.id);
   if (!found) throw new ApiError(0, 'Document was stored but is not listed.');
