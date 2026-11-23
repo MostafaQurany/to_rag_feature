@@ -1,7 +1,13 @@
 'use client';
 
 import React from 'react';
-import type { RuleSuggestion, SchemaField, SchemaInfo } from '@/lib/api';
+import type { PolicyRule, RuleSuggestion, SchemaField, SchemaInfo } from '@/lib/api';
+
+function ruleText(r: PolicyRule): string {
+  if (r.rule === 'min_value') return `at least ${r.value}`;
+  if (r.rule === 'max_value') return `at most ${r.value}`;
+  return `one of: ${(r.value as string[]).join(', ')}`;
+}
 
 
 
@@ -24,6 +30,10 @@ export default function Step4Mapping({
   notice,
   onUseFileSchema,
   canCreateSchema,
+  policyRules,
+  policyLoading,
+  acceptedPolicy,
+  onTogglePolicy,
   ruleSuggestions,
   acceptedRules,
   onToggleRule,
@@ -43,6 +53,10 @@ export default function Step4Mapping({
   notice: string | null;
   onUseFileSchema: () => void;
   canCreateSchema: boolean;
+  policyRules: PolicyRule[];
+  policyLoading: boolean;
+  acceptedPolicy: Set<string>;
+  onTogglePolicy: (key: string) => void;
   ruleSuggestions: RuleSuggestion[];
   acceptedRules: Set<string>;
   onToggleRule: (field: string) => void;
@@ -114,6 +128,38 @@ export default function Step4Mapping({
               </span>
             </label>
           ))}
+        </div>
+      )}
+
+      {(policyLoading || policyRules.length > 0) && (
+        <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs space-y-2">
+          <div className="font-semibold text-emerald-900">
+            Limits found in your company documents (each quote is checked against the document). Untick any you do
+            not want.
+          </div>
+          {policyLoading && policyRules.length === 0 && (
+            <div className="text-gray-600">Reading your published documents for limits…</div>
+          )}
+          {policyRules.map((r) => {
+            const key = `${r.field_name}:${r.rule}`;
+            return (
+              <label key={key} className="flex items-start gap-2 text-gray-800">
+                <input
+                  type="checkbox"
+                  checked={acceptedPolicy.has(key)}
+                  onChange={() => onTogglePolicy(key)}
+                  className="mt-0.5"
+                />
+                <span>
+                  <b>{r.field_name}</b>: {ruleText(r)}
+                  <span className="block text-gray-500 italic">
+                    “{r.quote}” — {r.file_name}
+                    {r.page_no ? `, page ${r.page_no}` : ''}
+                  </span>
+                </span>
+              </label>
+            );
+          })}
         </div>
       )}
 

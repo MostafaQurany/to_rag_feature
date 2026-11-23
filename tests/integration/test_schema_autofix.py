@@ -275,3 +275,56 @@ async def test_foreign_key_columns_are_detected_from_data_and_linked() -> None:
             headers=h,
         )
         assert bad.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_policy_rules_are_stored_with_their_source_and_contradictions_rejected() -> None:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        h = await _register(client)
+        loan = (
+            await client.post(
+                "/api/v1/schemas",
+                json={
+                    "name": "Loan",
+                    "fields": [
+                        {"field_name": "duration_months", "data_type": "INTEGER"},
+                        {"field_name": "status", "data_type": "STRING"},
+                    ],
+                },
+                headers=h,
+            )
+        ).json()
+        src = {"max_value": {"file_name": "policy.docx", "page_no": 2, "quote": "The maximum tenor is 60 months."}}
+        ok = await client.post(
+            f"/api/v1/schemas/{loan['id']}/apply-rules",
+            json={
+                "rules": [
+                    {"field_name": "duration_months", "min_value": "1", "max_value": "60", "sources": src},
+                    {"field_name": "status", "allowed_values": ["Active", "Closed"]},
+                ]
+            },
+            headers=h,
+        )
+        assert ok.status_code == 200, ok.text
+        fields = {
+            f["field_name"]: f
+            for s in (await client.get("/api/v1/schemas", headers=h)).json()
+            if s["id"] == loan["id"]
+            for f in s["fields"]
+        }
+        assert fields["duration_months"]["max_value"] == "60"
+        assert fields["duration_months"]["rule_sources"]["max_value"]["file_name"] == "policy.docx"
+        assert fields["status"]["allowed_values"] == ["Active", "Closed"]
+
+        crossed = await client.post(
+            f"/api/v1/schemas/{loan['id']}/apply-rules",
+            json={"rules": [{"field_name": "duration_months", "max_value": "0"}]},
+            headers=h,
+        )
+        assert crossed.status_code == 422  # min 1 is above the new max 0
+        wrong = await client.post(
+            f"/api/v1/schemas/{loan['id']}/apply-rules",
+            json={"rules": [{"field_name": "status", "max_value": "5"}]},
+            headers=h,
+        )
+        assert wrong.status_code == 422  # a number limit on a text field

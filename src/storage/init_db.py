@@ -67,6 +67,9 @@ async def init_database() -> None:
             "ALTER TABLE schema_fields ADD COLUMN IF NOT EXISTS min_value NUMERIC(38,10);",
             "ALTER TABLE schema_fields ADD COLUMN IF NOT EXISTS references_schema VARCHAR(100);",
             "ALTER TABLE schema_fields ADD COLUMN IF NOT EXISTS references_field VARCHAR(100);",
+            "ALTER TABLE schema_fields ADD COLUMN IF NOT EXISTS max_value NUMERIC(38,10);",
+            "ALTER TABLE schema_fields ADD COLUMN IF NOT EXISTS allowed_values JSONB;",
+            "ALTER TABLE schema_fields ADD COLUMN IF NOT EXISTS rule_sources JSONB;",
         ):
             await conn.execute(text(ddl))
         await conn.execute(text(

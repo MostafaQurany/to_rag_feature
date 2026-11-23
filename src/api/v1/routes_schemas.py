@@ -13,9 +13,12 @@ from sqlalchemy.orm import selectinload
 
 from src.api.v1.utils import parse_uuid
 from src.core.database import get_db_session
+from src.core.llm_provider import get_llm_provider
 from src.core.security import TokenData, get_current_user, require_roles
+from src.knowledge.hybrid_retriever import retriever
 from src.schemas.inference import infer_type, slug_field_name
 from src.schemas.mapping_engine import MappingSuggestionPayload, mapping_engine
+from src.schemas.policy_rules import PolicyChunk, PolicyField, extract_policy_rules
 from src.schemas.references import detect_references
 from src.schemas.registry import schema_registry
 from src.schemas.rules import FieldRuleState, suggest_rules
@@ -62,10 +65,13 @@ class SchemaFieldSummary(BaseModel):
     is_key: bool = False
     validation_regex: str | None = None
     min_value: Decimal | None = None
+    max_value: Decimal | None = None
+    allowed_values: list[str] | None = None
+    rule_sources: dict[str, Any] | None = None
     references_schema: str | None = None
     references_field: str | None = None
 
-    @field_serializer("min_value")
+    @field_serializer("min_value", "max_value")
     def _plain_decimal(self, value: Decimal | None) -> str | None:
         # the column is NUMERIC(38,10): print 0 as "0", not "0E-10"
         return None if value is None else format(value.normalize(), "f")
@@ -107,6 +113,9 @@ async def list_schemas(
                     is_key=f.is_key,
                     validation_regex=f.validation_regex,
                     min_value=f.min_value,
+                    max_value=f.max_value,
+                    allowed_values=f.allowed_values,
+                    rule_sources=f.rule_sources,
                     references_schema=f.references_schema,
                     references_field=f.references_field,
                 )
@@ -223,6 +232,8 @@ class SchemaFieldInput(BaseModel):
     scale: int | None = Field(default=None, ge=0, le=18)
     validation_regex: str | None = Field(default=None, max_length=255)
     min_value: Decimal | None = None
+    max_value: Decimal | None = None
+    allowed_values: list[str] | None = Field(default=None, max_length=200)
     references_schema: str | None = Field(default=None, max_length=100)
     references_field: str | None = Field(default=None, max_length=100)
 
@@ -310,6 +321,9 @@ async def create_schema(
                 is_key=f.is_key,
                 validation_regex=f.validation_regex,
                 min_value=f.min_value,
+                max_value=f.max_value,
+                allowed_values=f.allowed_values,
+                rule_sources=f.rule_sources,
                 references_schema=f.references_schema,
                 references_field=f.references_field,
             )
@@ -433,6 +447,10 @@ class RuleSuggestionOut(BaseModel):
 class RuleChange(BaseModel):
     field_name: str
     min_value: Decimal | None = None
+    max_value: Decimal | None = None
+    allowed_values: list[str] | None = Field(default=None, max_length=200)
+    # document the rule came from (kept with the field): {rule: {file_name, page_no, quote}}
+    sources: dict[str, Any] | None = None
     precision: int | None = Field(default=None, ge=1, le=38)
     scale: int | None = Field(default=None, ge=0, le=18)
     references_schema: str | None = Field(default=None, max_length=100)
@@ -528,6 +546,18 @@ async def apply_field_rules(
             if field.data_type not in {"NUMERIC", "INTEGER"}:
                 raise HTTPException(status_code=422, detail=f"'{rule.field_name}': min_value needs a number field.")
             field.min_value = rule.min_value
+        if rule.max_value is not None:
+            if field.data_type not in {"NUMERIC", "INTEGER"}:
+                raise HTTPException(status_code=422, detail=f"'{rule.field_name}': max_value needs a number field.")
+            field.max_value = rule.max_value
+        if field.min_value is not None and field.max_value is not None and field.min_value > field.max_value:
+            raise HTTPException(status_code=422, detail=f"'{rule.field_name}': min_value is above max_value.")
+        if rule.allowed_values is not None:
+            if field.data_type != "STRING":
+                raise HTTPException(status_code=422, detail=f"'{rule.field_name}': allowed_values need a text field.")
+            field.allowed_values = [v.strip() for v in rule.allowed_values if v.strip()] or None
+        if rule.sources:
+            field.rule_sources = {**(field.rule_sources or {}), **rule.sources}
         if rule.scale is not None or rule.precision is not None:
             if field.data_type != "NUMERIC":
                 raise HTTPException(status_code=422, detail=f"'{rule.field_name}': precision/scale need a NUMERIC field.")
@@ -539,3 +569,65 @@ async def apply_field_rules(
         applied += 1
     await db.commit()
     return {"applied": applied}
+
+
+class PolicyRuleOut(BaseModel):
+    field_name: str
+    rule: str
+    value: str | list[str]
+    file_name: str
+    page_no: int | None
+    quote: str
+
+
+@router.post("/{schema_id}/suggest-policy-rules", response_model=list[PolicyRuleOut])
+async def suggest_policy_rules(
+    schema_id: str,
+    req: SuggestRulesRequest,
+    current_user: TokenData = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Limits the company's published documents state for these fields (verified quotes, reviewer decides)."""
+    target = next(
+        (s for s in await _tenant_schemas(db, current_user.tenant_id) if str(s.id) == schema_id), None
+    )
+    if target is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Schema definition not found.")
+    wanted = set(req.field_names)
+    fields = [
+        PolicyField(
+            name=f.field_name,
+            data_type=f.data_type,
+            min_value=None if f.min_value is None else str(f.min_value),
+            max_value=None if f.max_value is None else str(f.max_value),
+            allowed_values=f.allowed_values,
+        )
+        for f in target.fields
+        if f.field_name in wanted
+    ]
+    chunks: list[PolicyChunk] = []
+    seen: set[str] = set()
+    for f in fields:
+        words = f.name.replace("_", " ")
+        try:
+            found = await retriever.search(
+                query=f"{words} maximum minimum limit allowed",
+                tenant_id=current_user.tenant_id,
+                db=db,
+                top_k=3,
+                only_published=True,
+            )
+        except Exception:  # search backend down: no document-based rules
+            return []
+        for c in found:
+            if c.chunk_id not in seen and len(chunks) < 10:
+                seen.add(c.chunk_id)
+                chunks.append(
+                    PolicyChunk(
+                        file_name=str(c.provenance.get("file_name", "document")),
+                        page_no=c.provenance.get("page_no"),
+                        text=c.content,
+                    )
+                )
+    rules = await extract_policy_rules(get_llm_provider(), fields, chunks)
+    return [PolicyRuleOut(**r.__dict__) for r in rules]

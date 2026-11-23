@@ -19,6 +19,8 @@ class SchemaFieldDTO(BaseModel):
     is_required: bool = False
     is_key: bool = False  # part of the business key used for matching/deduplication
     min_value: Decimal | None = None  # inclusive lower bound for INTEGER/NUMERIC
+    max_value: Decimal | None = None  # inclusive upper bound for INTEGER/NUMERIC
+    allowed_values: list[str] | None = None  # STRING: value must be one of these
     references_schema: str | None = None  # value must exist in this schema's entities...
     references_field: str | None = None  # ...under this attribute
     validation_regex: str | None = None
@@ -149,6 +151,8 @@ class SchemaRegistry:
                 is_required=f.is_required,
                 is_key=f.is_key,
                 min_value=f.min_value,
+                max_value=f.max_value,
+                allowed_values=f.allowed_values,
                 references_schema=f.references_schema,
                 references_field=f.references_field,
                 validation_regex=f.validation_regex,

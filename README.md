@@ -140,6 +140,16 @@ PDF and DOCX can be uploaded from the wizard's upload step; they are parsed and 
 published from the Knowledge page. Only `.xlsx` goes through mapping, validation and approval.
 `/readyz` reports Ollama reachability under `optional` but never fails because of it.
 
+## Validation rules: proposed from your documents, enforced by code
+
+In the import wizard's mapping step the system proposes rules for the mapped fields, and an admin accepts or unticks each one:
+
+- **From field names and types** (fixed lists in `src/schemas/rules.py`): not negative, money with 2 decimals, a reference to another schema's key.
+- **From your published documents**: the model reads policy excerpts and proposes a minimum, a maximum or a closed list of allowed values. A proposal is shown only if its quote appears word for word in the cited excerpt, the value is inside that quote, the field type fits, and the quote itself says whether it is a floor or a ceiling (so "maximum tenor 60" can never become a minimum). The source document and quote are stored with the rule.
+- **Enforcement is plain code** (`src/validation/deterministic.py`), never the model.
+
+New columns (`max_value`, `allowed_values`, `rule_sources`) are added by `python -m src.storage.init_db`; run it once after pulling.
+
 ## Sharing a demo through ngrok (one public URL)
 
 The browser must reach the UI and the API on the same origin, so the production build proxies `/api/v1/*` to the backend:

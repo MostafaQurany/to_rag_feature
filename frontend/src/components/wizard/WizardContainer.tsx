@@ -19,7 +19,9 @@ import {
   applyRules,
   extendSchema,
   removeJobFile,
+  suggestPolicyRules,
   suggestRules,
+  type PolicyRule,
   type RuleSuggestion,
   schemaFromFile,
   suggestSchema,
@@ -92,6 +94,9 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
   const [extraJobs, setExtraJobs] = useState<{ id: string; title: string }[]>([]);
   const [schemaNotice, setSchemaNotice] = useState<string | null>(null);
   const [refs, setRefs] = useState<Record<string, { schema: string; field: string }>>({});
+  const [policyRules, setPolicyRules] = useState<PolicyRule[]>([]);
+  const [acceptedPolicy, setAcceptedPolicy] = useState<Set<string>>(new Set());
+  const [policyLoading, setPolicyLoading] = useState(false);
   const [ruleSuggestions, setRuleSuggestions] = useState<RuleSuggestion[]>([]);
   const [acceptedRules, setAcceptedRules] = useState<Set<string>>(new Set());
 
@@ -198,6 +203,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
       setResolved(new Set());
       // rules the matched fields are missing (admins can apply them)
       const matched = Object.values(next).filter((v) => v !== NEW_FIELD);
+      setPolicyRules([]);
       if (isAdmin && matched.length) {
         try {
           const found = await suggestRules(schema, matched);
@@ -206,6 +212,15 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
         } catch {
           setRuleSuggestions([]);
         }
+        // limits stated in the company's own documents: slow (search + model), so it fills in afterwards
+        setPolicyLoading(true);
+        void suggestPolicyRules(schema, matched)
+          .then((found) => {
+            setPolicyRules(found);
+            setAcceptedPolicy(new Set(found.map((r) => `${r.field_name}:${r.rule}`)));
+          })
+          .catch(() => setPolicyRules([]))
+          .finally(() => setPolicyLoading(false));
       } else {
         setRuleSuggestions([]);
       }
@@ -297,7 +312,8 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
           setSchemas(await listSchemas());
         }
         const chosenRules = ruleSuggestions.filter((r) => acceptedRules.has(r.field_name));
-        if (chosenRules.length) await applyRules(schemaId, chosenRules);
+        const chosenPolicy = policyRules.filter((r) => acceptedPolicy.has(`${r.field_name}:${r.rule}`));
+        if (chosenRules.length || chosenPolicy.length) await applyRules(schemaId, chosenRules, chosenPolicy);
         await processJob(job.id, { schema_id: schemaId, mapping: finalMapping, sheet_name: currentSheet.sheet_name });
         let status = 'QUEUED';
         for (let i = 0; i < POLL_MAX; i++) {
@@ -541,6 +557,17 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
                 run(() => buildFileSchema('You chose to build a schema from this file.'))
               }
               canCreateSchema={isAdmin}
+              policyRules={policyRules}
+              policyLoading={policyLoading}
+              acceptedPolicy={acceptedPolicy}
+              onTogglePolicy={(key) =>
+                setAcceptedPolicy((prev) => {
+                  const copy = new Set(prev);
+                  if (copy.has(key)) copy.delete(key);
+                  else copy.add(key);
+                  return copy;
+                })
+              }
               ruleSuggestions={ruleSuggestions}
               acceptedRules={acceptedRules}
               onToggleRule={(f) =>

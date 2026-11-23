@@ -307,11 +307,43 @@ export const suggestRules = (schemaId: string, field_names: string[]) =>
     body: JSON.stringify({ field_names }),
   });
 
-export const applyRules = (schemaId: string, rules: RuleSuggestion[]) =>
-  apiFetch<{ applied: number }>(`/schemas/${schemaId}/apply-rules`, {
+export interface PolicyRule {
+  field_name: string;
+  rule: 'min_value' | 'max_value' | 'allowed_values';
+  value: string | string[];
+  file_name: string;
+  page_no: number | null;
+  quote: string;
+}
+
+/** Limits the company's published documents state for these fields (quotes verified server side). */
+export const suggestPolicyRules = (schemaId: string, field_names: string[]) =>
+  apiFetch<PolicyRule[]>(`/schemas/${schemaId}/suggest-policy-rules`, {
     method: 'POST',
-    body: JSON.stringify({ rules: rules.map((r) => ({ field_name: r.field_name, ...r.changes })) }),
+    body: JSON.stringify({ field_names }),
   });
+
+/** Accepted name-based and document-based rules, merged per field, saved on the schema. */
+export const applyRules = (schemaId: string, rules: RuleSuggestion[], policy: PolicyRule[] = []) => {
+  const byField = new Map<string, Record<string, unknown>>();
+  const entry = (name: string) => {
+    if (!byField.has(name)) byField.set(name, { field_name: name });
+    return byField.get(name)!;
+  };
+  for (const r of rules) Object.assign(entry(r.field_name), r.changes);
+  for (const p of policy) {
+    const e = entry(p.field_name);
+    e[p.rule] = p.value;
+    e.sources = {
+      ...((e.sources as Record<string, unknown>) ?? {}),
+      [p.rule]: { file_name: p.file_name, page_no: p.page_no, quote: p.quote },
+    };
+  }
+  return apiFetch<{ applied: number }>(`/schemas/${schemaId}/apply-rules`, {
+    method: 'POST',
+    body: JSON.stringify({ rules: [...byField.values()] }),
+  });
+};
 
 export interface NewColumn {
   source_column: string;

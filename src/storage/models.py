@@ -138,6 +138,9 @@ class SchemaField(Base):
     is_required: Mapped[bool] = mapped_column(Boolean, default=False)
     is_key: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     min_value: Mapped[Decimal | None] = mapped_column(Numeric(38, 10), nullable=True)
+    max_value: Mapped[Decimal | None] = mapped_column(Numeric(38, 10), nullable=True)
+    allowed_values: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)  # STRING fields: closed list
+    rule_sources: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)  # rule -> document + quote
     references_schema: Mapped[str | None] = mapped_column(String(100), nullable=True)  # schema name
     references_field: Mapped[str | None] = mapped_column(String(100), nullable=True)  # its attribute
     validation_regex: Mapped[str | None] = mapped_column(String(255), nullable=True)

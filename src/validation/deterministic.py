@@ -199,6 +199,13 @@ class DeterministicValidator:
                     row_idx, sf, val, "OUT_OF_RANGE", f"Field '{sf.field_name}' must not be negative."
                 )
             )
+        if sf.max_value is not None and dec > sf.max_value:
+            errors.append(
+                self._error(
+                    row_idx, sf, val, "OUT_OF_RANGE",
+                    f"Field '{sf.field_name}' must be at most {_plain_decimal(sf.max_value)}.",
+                )
+            )
         return dec, errors
 
     def _validate_integer(
@@ -213,6 +220,13 @@ class DeterministicValidator:
                     self._error(
                         row_idx, sf, val, "OUT_OF_RANGE",
                         f"Field '{sf.field_name}' must be at least {_plain_decimal(sf.min_value)}.",
+                    )
+                ]
+            if sf.max_value is not None and dec > sf.max_value:
+                return None, [
+                    self._error(
+                        row_idx, sf, val, "OUT_OF_RANGE",
+                        f"Field '{sf.field_name}' must be at most {_plain_decimal(sf.max_value)}.",
                     )
                 ]
             return int(dec), []
@@ -288,6 +302,13 @@ class DeterministicValidator:
                 self._error(
                     row_idx, sf, val, "INVALID_FORMAT",
                     f"Value '{val}' violates pattern {sf.validation_regex}.",
+                )
+            ]
+        if sf.allowed_values and str_val.casefold() not in {v.casefold() for v in sf.allowed_values}:
+            return str_val, [
+                self._error(
+                    row_idx, sf, val, "INVALID_FORMAT",
+                    f"Value '{val}' is not allowed; expected one of: {', '.join(sf.allowed_values)}.",
                 )
             ]
         return str_val, []
