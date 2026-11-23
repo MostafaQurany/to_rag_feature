@@ -120,13 +120,25 @@ Measured on this machine (RTX 2060 6 GB, Ollama, Docling weights downloaded):
 | Retrieval, 40 synthetic clauses / 20 pages | Recall@5 100 %, Recall@1 82 % | `scripts/bench_retrieval.py` |
 
 The retrieval corpus is synthetic and the PDF is a generated text PDF, so these numbers compare
-configurations; they do not prove accuracy on your real documents. Still not measured: OCR and
-table accuracy on scanned/Arabic PDFs (needs a labelled set), and recall on real policy corpora.
+configurations; they do not prove accuracy on your real documents.
 
-Known limits: only `.xlsx` flows through the staging wizard (PDF/DOCX are indexed via
-`/knowledge/files/{id}/index`, from the Knowledge page). `/readyz` reports Ollama reachability under
-`optional` but never fails because of it. OCR/table accuracy on a labelled scanned set and recall on
-real corpora are still unmeasured.
+Document extraction on the synthetic test pack (`scripts/measure_doc_extraction.py <pack_dir>`,
+CPU, EasyOCR): **16 of 21 reference facts** appear in the chunks.
+
+| File | Found | Missed |
+|---|---|---|
+| A07 Word policy | 4/4 | - |
+| A10 fees table (digital PDF) | 3/3 | - |
+| A09 scanned PDF (OCR) | 5/7 | date printed `15-04-2026` (not `2026-04-15`); no `EGP` token |
+| A08 digital Arabic/English PDF | 4/7 | `CN-A-2026-014` and the Arabic name come out scrambled: the PDF's own text layer stores bidirectional runs out of order (`CN A- -2026-014`), so the contract ID is not recoverable without guessing |
+
+Missed A08 facts are not repaired because that would mean inventing a value. Answers to the five
+pack questions were correct in the UI (document fee 75.00, scanned loan 240,000.00, no interest rate
+invented). Still not measured: recall on real policy corpora and OCR accuracy on a large labelled set.
+
+PDF and DOCX can be uploaded from the wizard's upload step; they are parsed and indexed there and
+published from the Knowledge page. Only `.xlsx` goes through mapping, validation and approval.
+`/readyz` reports Ollama reachability under `optional` but never fails because of it.
 
 ## Sharing a demo through ngrok (one public URL)
 

@@ -15,8 +15,10 @@ import {
   restoreRecord,
   rollbackJob,
   suggestMapping,
+  uploadDocument,
   uploadFile,
   type ApprovalResult,
+  type KnowledgeFile,
   type ImportJob,
   type JobAnalysis,
   type SchemaInfo,
@@ -34,7 +36,7 @@ import Step8Complete from './Step8Complete';
 
 const WIZARD_STEPS = [
   { id: 1, title: 'Setup', description: 'Name the import and choose its strategy' },
-  { id: 2, title: 'Upload', description: 'Upload and verify the spreadsheet' },
+  { id: 2, title: 'Upload', description: 'Upload and verify the spreadsheet (or a PDF/DOCX document)' },
   { id: 3, title: 'Analyze', description: 'Sheets, headers and a data preview' },
   { id: 4, title: 'Map Fields', description: 'Choose the schema and map columns' },
   { id: 5, title: 'Validate', description: 'Review rule results and correct cells' },
@@ -60,6 +62,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
   const [maxStep, setMaxStep] = useState(1);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [indexedDocs, setIndexedDocs] = useState<KnowledgeFile[]>([]);
 
   const [title, setTitle] = useState('');
   const [importMode, setImportMode] = useState<'DELTA' | 'FULL_SNAPSHOT'>('DELTA');
@@ -247,8 +250,16 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
   const onUpload = (file: File) =>
     run(async () => {
       if (!job) throw new ApiError(0, 'Create the import first.');
-      if (!file.name.toLowerCase().endsWith('.xlsx')) {
-        throw new ApiError(0, 'Only .xlsx spreadsheets can be imported into staging.');
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith('.pdf') || lower.endsWith('.docx')) {
+        // Documents are not mapped to schemas: they are parsed (OCR for scans), chunked and embedded,
+        // then published from the Knowledge page.
+        const doc = await uploadDocument(file);
+        setIndexedDocs((prev) => [doc, ...prev]);
+        return;
+      }
+      if (!lower.endsWith('.xlsx')) {
+        throw new ApiError(0, 'Supported files: .xlsx (import), .pdf and .docx (knowledge documents).');
       }
       await uploadFile(job.id, file);
       await refreshJob(job.id);
@@ -362,7 +373,9 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
               locked={job !== null}
             />
           )}
-          {step === 2 && <Step2Upload files={job?.files ?? []} onUpload={onUpload} disabled={busy || !job} />}
+          {step === 2 && (
+            <Step2Upload files={job?.files ?? []} documents={indexedDocs} onUpload={onUpload} disabled={busy || !job} />
+          )}
           {step === 3 && analysis && (
             <Step3Analyze analysis={analysis} sheetName={currentSheet?.sheet_name ?? ''} onSheetChange={setSheetName} />
           )}

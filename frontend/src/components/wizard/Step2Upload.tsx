@@ -1,7 +1,8 @@
 'use client';
 
 import React, { useState } from 'react';
-import type { JobFile } from '@/lib/api';
+import Link from 'next/link';
+import type { JobFile, KnowledgeFile } from '@/lib/api';
 
 function formatSize(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -10,10 +11,12 @@ function formatSize(bytes: number): string {
 
 export default function Step2Upload({
   files,
+  documents,
   onUpload,
   disabled,
 }: {
   files: JobFile[];
+  documents: KnowledgeFile[];
   onUpload: (file: File) => void;
   disabled: boolean;
 }) {
@@ -40,20 +43,21 @@ export default function Step2Upload({
           dragOver ? 'border-blue-500 bg-blue-50/50' : 'border-gray-200 bg-gray-50/50'
         }`}
       >
-        <p className="text-sm font-semibold text-gray-700 mb-1">Drag and drop an Excel file here, or browse</p>
+        <p className="text-sm font-semibold text-gray-700 mb-1">Drag and drop a file here, or browse</p>
         <p className="text-xs text-gray-400 mb-4">
-          .xlsx up to 50 MB. Files are verified (signature, structure, size) before they are stored.
+          .xlsx is imported into staging. .pdf and .docx are parsed (OCR for scans) and indexed for search. Up to 50 MB;
+          files are verified (signature, structure, size) before they are stored.
         </p>
         <label
           className={`inline-block px-4 py-2 bg-white border border-gray-300 rounded-lg text-xs font-semibold text-gray-700 shadow-sm ${
             disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer hover:bg-gray-50'
           }`}
         >
-          Select spreadsheet
+          Select file
           <input
             type="file"
             className="hidden"
-            accept=".xlsx"
+            accept=".xlsx,.pdf,.docx"
             disabled={disabled}
             onChange={(e) => {
               pick(e.target.files);
@@ -62,6 +66,24 @@ export default function Step2Upload({
           />
         </label>
       </div>
+
+      {documents.length > 0 && (
+        <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 text-sm space-y-2">
+          {documents.map((d) => (
+            <div key={d.id} className="flex justify-between">
+              <span className="font-semibold text-gray-800">{d.file_name}</span>
+              <span className="text-xs text-gray-600">{d.chunks} chunks indexed (not published)</span>
+            </div>
+          ))}
+          <p className="text-xs text-gray-600">
+            Documents do not go through mapping or approval here. Publish them from the{' '}
+            <Link href="/knowledge" className="underline font-semibold text-blue-700">
+              Knowledge page
+            </Link>{' '}
+            to make them searchable.
+          </p>
+        </div>
+      )}
 
       {files.length > 0 && (
         <div className="bg-white border border-gray-200 rounded-xl divide-y">

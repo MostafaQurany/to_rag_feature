@@ -22,6 +22,24 @@ _SOURCE_RE = re.compile(r"source\s*\[?(\d+)", re.IGNORECASE)
 _PAGE_RE = re.compile(r"page\s*(\d+)", re.IGNORECASE)
 
 
+_REFUSAL = "do not contain sufficient information"
+
+
+def is_refusal(answer: str) -> bool:
+    """True when the model declined to answer.
+
+    A caveat sentence inside an otherwise sourced answer ("...do not contain sufficient information
+    to confirm other contracts") is not a refusal: the answer is a refusal only when the phrase opens
+    it (first 60 characters), or appears with no source reference anywhere.
+    """
+    lowered = answer.lower()
+    if _REFUSAL not in lowered:
+        return False
+    if lowered.find(_REFUSAL) < 60:  # opens the answer: "The provided documents do not contain..."
+        return True
+    return not (_SOURCE_RE.search(answer) or _PAGE_RE.search(answer))
+
+
 def select_cited(
     answer: str, citations: list[dict[str, str | int]]
 ) -> list[dict[str, str | int]]:
@@ -95,7 +113,7 @@ User Query:
 
         resp = await self.llm.generate(prompt=prompt, system_prompt=system_prompt, temperature=0.0)
 
-        grounded = "do not contain sufficient information" not in resp.content.lower()
+        grounded = not is_refusal(resp.content)
         return CitedAnswer(
             query=query,
             answer=resp.content,

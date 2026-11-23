@@ -161,6 +161,20 @@ def test_citations_are_limited_to_sources_the_answer_uses():
     assert select_cited("x", []) == []
 
 
+def test_caveat_inside_a_sourced_answer_is_not_a_refusal():
+    from src.knowledge.synthesis import is_refusal
+
+    refusal = "The provided documents do not contain sufficient information to answer this question."
+    caveat = (
+        "The loan amount is 240,000.00 [Source [1]: a.pdf (Page 1)]. The provided documents do not "
+        "contain sufficient information to confirm other contracts with the same ID."
+    )
+    assert is_refusal(refusal)
+    assert is_refusal("Sorry. " + refusal)
+    assert not is_refusal(caveat)
+    assert not is_refusal("Rate is 14.5 [Source 1: Page 3]")
+
+
 def test_small_tables_stay_in_one_chunk_with_their_context():
     from src.knowledge.chunker import chunker
     from src.parsers.base import ParsedDocument, ParsedTable
