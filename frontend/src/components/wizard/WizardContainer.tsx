@@ -337,7 +337,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
   const buildFileSchema = async (reason: string) => {
     if (!currentSheet) return;
     const base = (job?.files[0]?.file_name ?? title ?? 'Imported data').replace(/\.[^.]+$/, '');
-    const created = await schemaFromFile(base || 'Imported data', columnsOf(currentSheet));
+    const created = await schemaFromFile(`${base || 'Imported data'} - ${currentSheet.sheet_name}`, columnsOf(currentSheet));
     setSchemas((prev) => [...prev, created]);
     setSchemaId(created.id);
     await loadSuggestions(created.id, currentSheet.headers, currentSheet.preview_rows);

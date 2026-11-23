@@ -70,7 +70,8 @@ async def test_extend_schema_and_create_schema_from_file() -> None:
             json={"source_headers": ["Loan Ref", "Customer ID"]},
             headers=h,
         )
-        assert ranked.status_code == 200 and len(ranked.json()) == 2  # Cust (extended in place) and Loans file
+        # the file-derived schema only competes when the file is essentially that sheet (<80% overlap here)
+        assert ranked.status_code == 200 and [r["schema_name"] for r in ranked.json()] == ["Cust"]
 
 
 @pytest.mark.asyncio

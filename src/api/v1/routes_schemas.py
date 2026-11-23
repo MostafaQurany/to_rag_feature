@@ -23,6 +23,8 @@ from src.storage.models import SchemaDefinition, SchemaField
 
 router = APIRouter(prefix="/schemas", tags=["Schema & Mapping Studio"])
 
+FROM_FILE_DESCRIPTION = "Created from an imported file"
+
 
 class SuggestMappingRequest(BaseModel):
     schema_id: str
@@ -194,6 +196,9 @@ async def suggest_schema(
         missing = [r for r in required if r not in hits]
         coverage = len(hits) / max(len(req.source_headers), 1)
         req_ratio = (len(required) - len(missing)) / len(required) if required else 1.0
+        if schema_def.description == FROM_FILE_DESCRIPTION and coverage < 0.8:
+            # a schema built from some earlier sheet only competes when this file is essentially that sheet
+            continue
         ranked.append(
             SchemaMatch(
                 schema_id=str(schema_def.id),
@@ -409,7 +414,7 @@ async def schema_from_file(
     """Create a schema from a spreadsheet's columns (no key, nothing required) when none fits."""
     fields = [f for _, f in _fields_for(req.columns, set())]
     return await create_schema(
-        CreateSchemaRequest(name=req.name, description="Created from an imported file", fields=fields),
+        CreateSchemaRequest(name=req.name, description=FROM_FILE_DESCRIPTION, fields=fields),
         current_user,
         db,
     )
