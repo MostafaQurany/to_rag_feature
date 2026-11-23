@@ -88,9 +88,9 @@ async def _entity_count(tenant: dict[str, Any]) -> int:
 
 
 async def _records(client: AsyncClient, tenant: dict[str, Any], job_id: str) -> list[dict[str, Any]]:
-    res = await client.get(f"/api/v1/staging/{job_id}/records", headers=_auth(tenant))
+    res = await client.get(f"/api/v1/staging/{job_id}/records?limit=200", headers=_auth(tenant))
     assert res.status_code == 200
-    return res.json()
+    return res.json()["items"]
 
 
 @pytest.mark.asyncio
@@ -183,7 +183,8 @@ async def test_other_tenant_cannot_approve_or_edit() -> None:
             headers=_auth(b),
         )
         assert edit.status_code == 404
-        assert await _records(client, b, job_id) == []
+        other = await client.get(f"/api/v1/staging/{job_id}/records", headers=_auth(b))
+        assert other.status_code == 404  # another company cannot even see that the job exists
 
 
 @pytest.mark.asyncio

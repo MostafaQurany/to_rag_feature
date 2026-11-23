@@ -168,6 +168,9 @@ class StagingRecord(Base):
     __table_args__ = (
         Index("idx_staging_tenant_job", "tenant_id", "import_job_id"),
         Index("idx_staging_status", "tenant_id", "validation_status"),
+        # filtered, keyset-paginated review lists and per-status counts stay index-only at millions of rows
+        Index("idx_staging_job_status_row", "tenant_id", "import_job_id", "validation_status", "row_index"),
+        Index("idx_staging_job_row", "tenant_id", "import_job_id", "row_index"),
     )
 
 
@@ -217,6 +220,7 @@ class EntityCorrection(Base):
 
     __table_args__ = (
         Index("idx_corrections_tenant", "tenant_id"),
+        Index("idx_corrections_staging", "staging_record_id"),
     )
 
 

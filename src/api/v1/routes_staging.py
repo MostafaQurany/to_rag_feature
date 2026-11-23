@@ -3,9 +3,9 @@
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.v1.utils import parse_uuid as _parse_uuid
@@ -13,7 +13,7 @@ from src.core.database import get_db_session
 from src.core.security import TokenData, get_current_user, require_roles
 from src.integrations.dispatcher import notify_event
 from src.knowledge.indexing import index_committed_job, reindex_entities
-from src.storage.models import StagingRecord
+from src.storage.models import ImportJob, StagingRecord
 from src.storage.versioning import DeletionsNotConfirmedError, DuplicateKeyError
 from src.validation.approval_workflow import (
     InvalidCorrectionError,
@@ -56,35 +56,218 @@ class ApprovalResponse(BaseModel):
     message: str
 
 
-@router.get("/{job_id}/records", response_model=list[StagingRecordResponse])
-async def list_staging_records(
+class StagingRecordSlim(BaseModel):
+    """A row as the review table needs it (no raw payload or provenance: fetch one record for those)."""
+
+    id: str
+    row_index: int
+    normalized_payload: dict[str, Any]
+    validation_status: str
+    validation_errors: list[Any] | None
+
+
+class StagingPage(BaseModel):
+    total: int
+    items: list[StagingRecordSlim]
+    next_after: int | None  # pass as after_row to get the next page; None on the last page
+
+
+class StagingSummary(BaseModel):
+    total: int
+    valid: int
+    warning: int
+    critical: int
+    excluded: int
+    columns: list[str]
+
+
+class BulkExcludeRequest(BaseModel):
+    status: str = Field(default="CRITICAL_ERROR", pattern="^(CRITICAL_ERROR|WARNING)$")
+    reason: str = Field(min_length=3, max_length=500)
+
+
+class BulkRestoreRequest(BaseModel):
+    reason: str = Field(min_length=3, max_length=500)
+
+
+class BulkResult(BaseModel):
+    affected: int
+
+
+MAX_PAGE = 200
+_STATUSES = "^(VALID|WARNING|CRITICAL_ERROR|EXCLUDED)$"
+
+
+async def _job_or_404(db: AsyncSession, current_user: TokenData, job_id: str) -> ImportJob:
+    job = (
+        await db.execute(
+            select(ImportJob).where(
+                ImportJob.id == _parse_uuid(job_id, "job_id"),
+                ImportJob.tenant_id == uuid.UUID(current_user.tenant_id),
+            )
+        )
+    ).scalar_one_or_none()
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Import job not found")
+    return job
+
+
+@router.get("/{job_id}/summary", response_model=StagingSummary)
+async def staging_summary(
     job_id: str,
     current_user: TokenData = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> Any:
-    """Retrieve staging records for an import job."""
-    tenant_uuid = uuid.UUID(current_user.tenant_id)
-    job_uuid = _parse_uuid(job_id, "job_id")
-
-    res = await db.execute(
-        select(StagingRecord)
-        .where(StagingRecord.import_job_id == job_uuid, StagingRecord.tenant_id == tenant_uuid)
-        .order_by(StagingRecord.row_index.asc())
-    )
-    records = res.scalars().all()
-
-    return [
-        StagingRecordResponse(
-            id=str(r.id),
-            row_index=r.row_index,
-            raw_payload=r.raw_payload,
-            normalized_payload=r.normalized_payload,
-            provenance_pointer=r.provenance_pointer,
-            validation_status=r.validation_status,
-            validation_errors=r.validation_errors,
+    """Live counts by status (one GROUP BY on an index) and the table's column names."""
+    job = await _job_or_404(db, current_user, job_id)
+    rows = (
+        await db.execute(
+            select(StagingRecord.validation_status, func.count())
+            .where(StagingRecord.import_job_id == job.id, StagingRecord.tenant_id == job.tenant_id)
+            .group_by(StagingRecord.validation_status)
         )
-        for r in records
-    ]
+    ).all()
+    counts = {s: int(n) for s, n in rows}
+    columns = (job.config or {}).get("columns")
+    if not columns:  # jobs staged before columns were recorded: derive from a small sample
+        sample = (
+            await db.execute(
+                text(
+                    "SELECT DISTINCT k FROM (SELECT normalized_payload FROM staging_records "
+                    "WHERE tenant_id = :t AND import_job_id = :j ORDER BY row_index LIMIT 200) s, "
+                    "LATERAL jsonb_object_keys(s.normalized_payload) AS k"
+                ),
+                {"t": job.tenant_id, "j": job.id},
+            )
+        ).scalars().all()
+        columns = sorted(sample)
+    return StagingSummary(
+        total=sum(counts.values()),
+        valid=counts.get("VALID", 0),
+        warning=counts.get("WARNING", 0),
+        critical=counts.get("CRITICAL_ERROR", 0),
+        excluded=counts.get("EXCLUDED", 0),
+        columns=list(columns),
+    )
+
+
+@router.get("/{job_id}/records", response_model=StagingPage)
+async def list_staging_records(
+    job_id: str,
+    row_status: str | None = Query(default=None, alias="status", pattern=_STATUSES),
+    limit: int = Query(default=50, ge=1, le=MAX_PAGE),
+    after_row: int | None = Query(default=None, ge=0),
+    current_user: TokenData = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """One page of staging records, oldest row first. Keyset paginated: pass next_after as after_row."""
+    job = await _job_or_404(db, current_user, job_id)
+    base = [StagingRecord.import_job_id == job.id, StagingRecord.tenant_id == job.tenant_id]
+    if row_status:
+        base.append(StagingRecord.validation_status == row_status)
+    total = int((await db.execute(select(func.count()).select_from(StagingRecord).where(*base))).scalar_one())
+    page_filter = [*base, StagingRecord.row_index > after_row] if after_row is not None else base
+    rows = (
+        await db.execute(
+            select(
+                StagingRecord.id,
+                StagingRecord.row_index,
+                StagingRecord.normalized_payload,
+                StagingRecord.validation_status,
+                StagingRecord.validation_errors,
+            )
+            .where(*page_filter)
+            .order_by(StagingRecord.row_index.asc())
+            .limit(limit + 1)
+        )
+    ).all()
+    more = len(rows) > limit
+    rows = rows[:limit]
+    return StagingPage(
+        total=total,
+        items=[
+            StagingRecordSlim(
+                id=str(r.id),
+                row_index=r.row_index,
+                normalized_payload=r.normalized_payload,
+                validation_status=r.validation_status,
+                validation_errors=r.validation_errors,
+            )
+            for r in rows
+        ],
+        next_after=rows[-1].row_index if more and rows else None,
+    )
+
+
+@router.get("/{job_id}/records/{record_id}", response_model=StagingRecordResponse)
+async def get_staging_record(
+    job_id: str,
+    record_id: str,
+    current_user: TokenData = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """The full record (raw values and provenance) for the reviewer who opened it."""
+    job = await _job_or_404(db, current_user, job_id)
+    r = (
+        await db.execute(
+            select(StagingRecord).where(
+                StagingRecord.id == _parse_uuid(record_id, "record_id"),
+                StagingRecord.import_job_id == job.id,
+                StagingRecord.tenant_id == job.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if r is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Staging record not found.")
+    return StagingRecordResponse(
+        id=str(r.id),
+        row_index=r.row_index,
+        raw_payload=r.raw_payload,
+        normalized_payload=r.normalized_payload,
+        provenance_pointer=r.provenance_pointer,
+        validation_status=r.validation_status,
+        validation_errors=r.validation_errors,
+    )
+
+
+@router.post("/{job_id}/bulk-exclude", response_model=BulkResult)
+async def bulk_exclude(
+    job_id: str,
+    req: BulkExcludeRequest,
+    current_user: TokenData = Depends(require_roles("ADMIN", "REVIEWER")),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Leave out every record of one status (default: all blocking rows). One audit row per record."""
+    _parse_uuid(job_id, "job_id")
+    try:
+        n = await approval_service.bulk_set_excluded(
+            current_user.tenant_id, job_id, current_user.user_id, req.status, True, req.reason, db
+        )
+    except RecordNotFoundError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+    except JobStateError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
+    return BulkResult(affected=n)
+
+
+@router.post("/{job_id}/bulk-restore", response_model=BulkResult)
+async def bulk_restore(
+    job_id: str,
+    req: BulkRestoreRequest,
+    current_user: TokenData = Depends(require_roles("ADMIN", "REVIEWER")),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Return every excluded record to the status its validation results imply."""
+    _parse_uuid(job_id, "job_id")
+    try:
+        n = await approval_service.bulk_set_excluded(
+            current_user.tenant_id, job_id, current_user.user_id, "EXCLUDED", False, req.reason, db
+        )
+    except RecordNotFoundError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+    except JobStateError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
+    return BulkResult(affected=n)
 
 
 @router.patch("/{job_id}/records/{record_id}", response_model=StagingRecordResponse)

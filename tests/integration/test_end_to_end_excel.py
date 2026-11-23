@@ -112,12 +112,14 @@ async def test_excel_flows_from_upload_to_approval() -> None:
         assert done["quality"]["total"] == 4
         assert done["quality"]["critical"] == 2  # invalid amount + duplicate key
 
-        records = (await client.get(f"/api/v1/staging/{job_id}/records", headers=h)).json()
+        records = (await client.get(f"/api/v1/staging/{job_id}/records?limit=200", headers=h)).json()["items"]
         by_row = {r["row_index"]: r for r in records}
         assert set(by_row) == {2, 3, 4, 6}  # zero-row (4) kept, empty row (5) skipped
         assert by_row[4]["normalized_payload"]["finance_amount"] == "0.0000"
-        assert by_row[2]["provenance_pointer"]["cells"]["contract_number"] == "A2"
-        assert by_row[2]["provenance_pointer"]["sheet"] == "Loans"
+        full = (await client.get(f"/api/v1/staging/{job_id}/records/{by_row[2]['id']}", headers=h)).json()
+        assert full["provenance_pointer"]["cells"]["contract_number"] == "A2"  # provenance is on the full record
+        assert full["provenance_pointer"]["sheet"] == "Loans"
+        assert "provenance_pointer" not in by_row[2]  # the list stays slim
         assert by_row[3]["validation_status"] == "CRITICAL_ERROR"
         assert by_row[6]["validation_status"] == "CRITICAL_ERROR"
 
@@ -149,7 +151,7 @@ async def test_excel_flows_from_upload_to_approval() -> None:
         # Another tenant sees nothing of this
         other = await _register(client)
         ho = {"Authorization": f"Bearer {other['access_token']}"}
-        assert (await client.get(f"/api/v1/staging/{job_id}/records", headers=ho)).json() == []
+        assert (await client.get(f"/api/v1/staging/{job_id}/records", headers=ho)).status_code == 404
         assert (await client.get(f"/api/v1/projects/jobs/{job_id}", headers=ho)).status_code == 404
 
 

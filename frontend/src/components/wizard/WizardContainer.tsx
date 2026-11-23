@@ -5,14 +5,11 @@ import {
   ApiError,
   analyzeJob,
   approveJob,
-  correctRecord,
   createJob,
   getJob,
   listSchemas,
-  listStaging,
+  getStagingSummary,
   processJob,
-  excludeRecord,
-  restoreRecord,
   rollbackJob,
   suggestMapping,
   deleteKnowledgeFile,
@@ -34,7 +31,7 @@ import {
   type ImportJob,
   type JobAnalysis,
   type SchemaInfo,
-  type StagingRecord,
+  type StagingSummary,
 } from '@/lib/api';
 import { useSession } from '@/lib/session';
 import Step1Setup from './Step1Setup';
@@ -113,7 +110,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
   const [ambiguous, setAmbiguous] = useState<Record<string, string[]>>({});
   const [resolved, setResolved] = useState<Set<string>>(new Set());
 
-  const [records, setRecords] = useState<StagingRecord[]>([]);
+  const [summary, setSummary] = useState<StagingSummary | null>(null);
   const [hasAgreed, setHasAgreed] = useState(false);
   const [needsDeletionConfirm, setNeedsDeletionConfirm] = useState(false);
   const [confirmDeletions, setConfirmDeletions] = useState(false);
@@ -146,7 +143,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
         setTitle(j.title);
         setImportMode(j.import_mode);
         if (j.status === 'STAGING') {
-          setRecords(await listStaging(j.id));
+          setSummary(await getStagingSummary(j.id));
           goto(5);
         } else if (j.status === 'COMMITTED' || j.status === 'ROLLED_BACK') {
           goto(8);
@@ -241,9 +238,15 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
     return currentSchema.fields.filter((f) => f.is_required && !mapped.has(f.field_name)).map((f) => f.field_name);
   }, [currentSchema, mapping]);
 
-  const criticalCount = records.filter((r) => r.validation_status === 'CRITICAL_ERROR').length;
-  const warningCount = records.filter((r) => r.validation_status === 'WARNING').length;
-  const excludedCount = records.filter((r) => r.validation_status === 'EXCLUDED').length;
+  // Counts come from the server (a grouped query), never from counting rows in the browser.
+  const criticalCount = summary?.critical ?? 0;
+  const warningCount = summary?.warning ?? 0;
+  const excludedCount = summary?.excluded ?? 0;
+  const validCount = summary?.valid ?? 0;
+  const committableCount = (summary?.total ?? 0) - excludedCount;
+  const refreshSummary = useCallback(async () => {
+    if (job) setSummary(await getStagingSummary(job.id));
+  }, [job]);
 
   /* ---------------- step actions ---------------- */
 
@@ -326,7 +329,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
           await new Promise((r) => setTimeout(r, POLL_MS));
         }
         if (status !== 'STAGING') throw new ApiError(0, 'Processing is taking too long. Reopen this job later.');
-        setRecords(await listStaging(job.id));
+        setSummary(await getStagingSummary(job.id));
         goto(5);
       } else if (step === 5) {
         if (criticalCount > 0) throw new ApiError(0, `${criticalCount} rows still have blocking errors.`);
@@ -416,19 +419,6 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
       if (failures.length) throw new ApiError(0, failures.join(' | '));
     });
 
-  const onExclude = async (recordId: string, excluded: boolean, reason: string): Promise<string | null> => {
-    if (!job) return 'No job.';
-    try {
-      const updated = excluded
-        ? await excludeRecord(job.id, recordId, reason)
-        : await restoreRecord(job.id, recordId, reason);
-      setRecords((prev) => prev.map((r) => (r.id === recordId ? updated : r)));
-      return null;
-    } catch (err) {
-      return message(err);
-    }
-  };
-
   const onRollback = () =>
     run(async () => {
       if (!job) return;
@@ -437,17 +427,6 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
       setApproval(null);
       await refreshJob(job.id);
     });
-
-  const onCellEdit = async (recordId: string, field: string, value: string): Promise<string | null> => {
-    if (!job) return 'No job.';
-    try {
-      const updated = await correctRecord(job.id, recordId, field, value, 'Manual review correction');
-      setRecords((prev) => prev.map((r) => (r.id === recordId ? updated : r)));
-      return null;
-    } catch (err) {
-      return message(err);
-    }
-  };
 
   const onSchemaChange = (id: string) =>
     run(async () => {
@@ -580,12 +559,14 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
               }
             />
           )}
-          {step === 5 && <Step5Validate records={records} onCellEdit={onCellEdit} onExclude={onExclude} quality={job?.quality ?? null} />}
+          {step === 5 && job && summary && (
+            <Step5Validate jobId={job.id} summary={summary} onChanged={refreshSummary} />
+          )}
           {step === 6 && (
             <Step6Preview
-              total={records.length - excludedCount}
+              total={committableCount}
               excluded={excludedCount}
-              valid={records.filter((r) => r.validation_status === 'VALID').length}
+              valid={validCount}
               warning={warningCount}
               critical={criticalCount}
               importMode={job?.import_mode ?? importMode}
@@ -595,7 +576,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
             <Step7Approve
               hasAgreed={hasAgreed}
               setHasAgreed={setHasAgreed}
-              recordCount={records.length - excludedCount}
+              recordCount={committableCount}
               excludedCount={excludedCount}
               warningCount={warningCount}
               importMode={job?.import_mode ?? importMode}

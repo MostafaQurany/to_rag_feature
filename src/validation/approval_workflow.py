@@ -9,7 +9,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.schemas.registry import schema_registry
@@ -188,6 +188,78 @@ class ApprovalWorkflowService:
         await db.commit()
         await db.refresh(record)
         return record
+
+    async def bulk_set_excluded(
+        self,
+        tenant_id: str,
+        job_id: str,
+        reviewer_user_id: str,
+        status_filter: str,
+        excluded: bool,
+        reason: str,
+        db: AsyncSession,
+    ) -> int:
+        """Exclude every record of one status (or restore every excluded one) in a single SQL statement.
+
+        Each affected record still gets its own audit row (who, why, previous and new status), written by
+        the same statement, so a reviewer can leave out 100,000 blocking rows without a per-row loop.
+        """
+        tenant_uuid = uuid.UUID(tenant_id)
+        job = await self._get_job(db, tenant_uuid, uuid.UUID(job_id), lock=True)
+        if job.status != EDITABLE_JOB_STATUS:
+            raise JobStateError(
+                f"Job is '{job.status}'; records can only be excluded while it is in STAGING."
+            )
+        params = {
+            "t": tenant_uuid,
+            "j": job.id,
+            "u": uuid.UUID(reviewer_user_id),
+            "reason": reason,
+        }
+        if excluded:
+            result = await db.execute(
+                text(
+                    """
+                    WITH changed AS (
+                        UPDATE staging_records SET validation_status = 'EXCLUDED'
+                        WHERE tenant_id = :t AND import_job_id = :j AND validation_status = :from_status
+                        RETURNING id
+                    )
+                    INSERT INTO entity_corrections
+                        (id, tenant_id, staging_record_id, field_name, original_extracted_value,
+                         corrected_value, reviewer_user_id, reason, created_at)
+                    SELECT gen_random_uuid(), :t, id, '__excluded__', :from_status, 'EXCLUDED', :u, :reason, now()
+                    FROM changed
+                    """
+                ),
+                {**params, "from_status": status_filter},
+            )
+        else:
+            result = await db.execute(
+                text(
+                    """
+                    WITH changed AS (
+                        UPDATE staging_records s SET validation_status = CASE
+                            WHEN EXISTS (
+                                SELECT 1 FROM jsonb_array_elements(COALESCE(s.validation_errors, '[]'::jsonb)) e
+                                WHERE e->>'severity' = 'CRITICAL'
+                            ) THEN 'CRITICAL_ERROR'
+                            WHEN jsonb_array_length(COALESCE(s.validation_errors, '[]'::jsonb)) > 0 THEN 'WARNING'
+                            ELSE 'VALID' END
+                        WHERE s.tenant_id = :t AND s.import_job_id = :j AND s.validation_status = 'EXCLUDED'
+                        RETURNING s.id, s.validation_status
+                    )
+                    INSERT INTO entity_corrections
+                        (id, tenant_id, staging_record_id, field_name, original_extracted_value,
+                         corrected_value, reviewer_user_id, reason, created_at)
+                    SELECT gen_random_uuid(), :t, id, '__restored__', 'EXCLUDED', validation_status, :u, :reason, now()
+                    FROM changed
+                    """
+                ),
+                params,
+            )
+        await db.commit()
+        return int(result.rowcount or 0)  # type: ignore[attr-defined]
 
     async def commit_approved_job(
         self,

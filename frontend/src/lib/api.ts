@@ -44,11 +44,20 @@ export async function apiFetch<T>(
     headers.set('Content-Type', 'application/json');
   }
 
+  // A request that never answers must not freeze the page: give up after a generous limit (uploads are slow).
+  const controller = new AbortController();
+  const limitMs = init.body instanceof FormData ? 30 * 60_000 : 2 * 60_000;
+  const timer = setTimeout(() => controller.abort(), limitMs);
   let res: Response;
   try {
-    res = await fetch(`${API_BASE}/api/v1${path}`, { ...init, headers });
-  } catch {
+    res = await fetch(`${API_BASE}/api/v1${path}`, { signal: controller.signal, ...init, headers });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiError(0, 'The server took too long to answer. Try again in a moment.');
+    }
     throw new ApiError(0, 'Cannot reach the API server.');
+  } finally {
+    clearTimeout(timer);
   }
 
   if (!res.ok) {
@@ -371,18 +380,60 @@ export interface ValidationIssue {
   rejected_value?: unknown;
 }
 
+export type StagingStatus = 'VALID' | 'WARNING' | 'CRITICAL_ERROR' | 'EXCLUDED';
+
 export interface StagingRecord {
   id: string;
   row_index: number;
-  raw_payload: Record<string, unknown>;
+  raw_payload?: Record<string, unknown>; // only on a single-record fetch
   normalized_payload: Record<string, unknown>;
-  provenance_pointer: Record<string, unknown>;
-  validation_status: 'VALID' | 'WARNING' | 'CRITICAL_ERROR' | 'EXCLUDED';
+  provenance_pointer?: Record<string, unknown>; // only on a single-record fetch
+  validation_status: StagingStatus;
   validation_errors: ValidationIssue[] | null;
 }
 
-export const listStaging = (jobId: string) =>
-  apiFetch<StagingRecord[]>(`/staging/${jobId}/records`);
+export interface StagingPage {
+  total: number;
+  items: StagingRecord[];
+  next_after: number | null;
+}
+
+export interface StagingSummary {
+  total: number;
+  valid: number;
+  warning: number;
+  critical: number;
+  excluded: number;
+  columns: string[];
+}
+
+/** Live counts by status; cheap at any size (one grouped query on the server). */
+export const getStagingSummary = (jobId: string) => apiFetch<StagingSummary>(`/staging/${jobId}/summary`);
+
+/** One page (default 50 rows) of staging records, oldest row first; pass next_after back as afterRow. */
+export const listStagingPage = (
+  jobId: string,
+  opts: { status?: StagingStatus; limit?: number; afterRow?: number | null } = {},
+) => {
+  const q = new URLSearchParams();
+  if (opts.status) q.set('status', opts.status);
+  q.set('limit', String(opts.limit ?? 50));
+  if (opts.afterRow != null) q.set('after_row', String(opts.afterRow));
+  return apiFetch<StagingPage>(`/staging/${jobId}/records?${q.toString()}`);
+};
+
+/** Leave out every record of one status in one request (audited per record on the server). */
+export const bulkExclude = (jobId: string, status: 'CRITICAL_ERROR' | 'WARNING', reason: string) =>
+  apiFetch<{ affected: number }>(`/staging/${jobId}/bulk-exclude`, {
+    method: 'POST',
+    body: JSON.stringify({ status, reason }),
+  });
+
+export const bulkRestore = (jobId: string, reason: string) =>
+  apiFetch<{ affected: number }>(`/staging/${jobId}/bulk-restore`, {
+    method: 'POST',
+    body: JSON.stringify({ reason }),
+  });
 
 export const correctRecord = (
   jobId: string,

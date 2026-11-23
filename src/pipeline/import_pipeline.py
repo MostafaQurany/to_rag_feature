@@ -271,7 +271,11 @@ async def _process(tenant_id: str, job_uuid: uuid.UUID) -> None:
         job = await db.get(ImportJob, job_uuid)
         assert job is not None
         score = round(100 * (counts["total"] - counts["critical"]) / counts["total"], 2)
-        job.config = {**config, "quality": {**counts, "score_percent": score}}
+        job.config = {
+            **config,
+            "quality": {**counts, "score_percent": score},
+            "columns": [f.field_name for f in fields],  # the review table's columns, O(1) to read later
+        }
         job.status = "STAGING"
         job.error_message = None
         await db.commit()

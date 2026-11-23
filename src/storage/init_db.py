@@ -72,6 +72,14 @@ async def init_database() -> None:
             "ALTER TABLE schema_fields ADD COLUMN IF NOT EXISTS rule_sources JSONB;",
         ):
             await conn.execute(text(ddl))
+        for ddl in (
+            "CREATE INDEX IF NOT EXISTS idx_staging_job_status_row "
+            "ON staging_records (tenant_id, import_job_id, validation_status, row_index);",
+            "CREATE INDEX IF NOT EXISTS idx_staging_job_row "
+            "ON staging_records (tenant_id, import_job_id, row_index);",
+            "CREATE INDEX IF NOT EXISTS idx_corrections_staging ON entity_corrections (staging_record_id);",
+        ):
+            await conn.execute(text(ddl))
         await conn.execute(text(
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_entity_key_version "
             "ON entities (tenant_id, schema_id, external_key, version) "
