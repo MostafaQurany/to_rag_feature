@@ -63,6 +63,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [indexedDocs, setIndexedDocs] = useState<KnowledgeFile[]>([]);
+  const [extraJobs, setExtraJobs] = useState<{ id: string; title: string }[]>([]);
 
   const [title, setTitle] = useState('');
   const [importMode, setImportMode] = useState<'DELTA' | 'FULL_SNAPSHOT'>('DELTA');
@@ -247,22 +248,46 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
       }
     });
 
-  const onUpload = (file: File) =>
+  /** pdf/docx -> document; xlsx -> spreadsheet. A PDF is also recognised by its signature. */
+  const kindOf = async (file: File): Promise<'document' | 'spreadsheet' | null> => {
+    const lower = file.name.toLowerCase();
+    if (lower.endsWith('.xlsx')) return 'spreadsheet';
+    if (lower.endsWith('.pdf') || lower.endsWith('.docx')) return 'document';
+    const head = new TextDecoder().decode(await file.slice(0, 5).arrayBuffer());
+    return head.startsWith('%PDF') ? 'document' : null;
+  };
+
+  const onUpload = (files: File[]) =>
     run(async () => {
       if (!job) throw new ApiError(0, 'Create the import first.');
-      const lower = file.name.toLowerCase();
-      if (lower.endsWith('.pdf') || lower.endsWith('.docx')) {
-        // Documents are not mapped to schemas: they are parsed (OCR for scans), chunked and embedded,
-        // then published from the Knowledge page.
-        const doc = await uploadDocument(file);
-        setIndexedDocs((prev) => [doc, ...prev]);
-        return;
+      const failures: string[] = [];
+      let jobHasSheet = job.files.length > 0;
+      for (const file of files) {
+        try {
+          const kind = await kindOf(file);
+          if (kind === 'document') {
+            // Parsed (OCR for scans), chunked and embedded; published later from the Knowledge page.
+            const doc = await uploadDocument(file);
+            setIndexedDocs((prev) => [doc, ...prev]);
+          } else if (kind === 'spreadsheet') {
+            if (!jobHasSheet) {
+              await uploadFile(job.id, file);
+              jobHasSheet = true;
+            } else {
+              // One import job maps one spreadsheet: further spreadsheets get their own job.
+              const extra = await createJob(file.name, importMode);
+              await uploadFile(extra.id, file);
+              setExtraJobs((prev) => [...prev, { id: extra.id, title: file.name }]);
+            }
+          } else {
+            failures.push(`${file.name}: unsupported type (use .xlsx, .pdf or .docx)`);
+          }
+        } catch (err) {
+          failures.push(`${file.name}: ${message(err)}`);
+        }
       }
-      if (!lower.endsWith('.xlsx')) {
-        throw new ApiError(0, 'Supported files: .xlsx (import), .pdf and .docx (knowledge documents).');
-      }
-      await uploadFile(job.id, file);
       await refreshJob(job.id);
+      if (failures.length) throw new ApiError(0, failures.join(' | '));
     });
 
   const onExclude = async (recordId: string, excluded: boolean, reason: string): Promise<string | null> => {
@@ -374,7 +399,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
             />
           )}
           {step === 2 && (
-            <Step2Upload files={job?.files ?? []} documents={indexedDocs} onUpload={onUpload} disabled={busy || !job} />
+            <Step2Upload files={job?.files ?? []} documents={indexedDocs} extraJobs={extraJobs} onUpload={onUpload} disabled={busy || !job} />
           )}
           {step === 3 && analysis && (
             <Step3Analyze analysis={analysis} sheetName={currentSheet?.sheet_name ?? ''} onSheetChange={setSheetName} />

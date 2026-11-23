@@ -12,18 +12,20 @@ function formatSize(bytes: number): string {
 export default function Step2Upload({
   files,
   documents,
+  extraJobs,
   onUpload,
   disabled,
 }: {
   files: JobFile[];
   documents: KnowledgeFile[];
-  onUpload: (file: File) => void;
+  extraJobs: { id: string; title: string }[];
+  onUpload: (files: File[]) => void;
   disabled: boolean;
 }) {
   const [dragOver, setDragOver] = useState(false);
 
   const pick = (list: FileList | null) => {
-    if (list && list[0] && !disabled) onUpload(list[0]);
+    if (list && list.length > 0 && !disabled) onUpload(Array.from(list));
   };
 
   return (
@@ -43,19 +45,21 @@ export default function Step2Upload({
           dragOver ? 'border-blue-500 bg-blue-50/50' : 'border-gray-200 bg-gray-50/50'
         }`}
       >
-        <p className="text-sm font-semibold text-gray-700 mb-1">Drag and drop a file here, or browse</p>
+        <p className="text-sm font-semibold text-gray-700 mb-1">Drag and drop files here, or browse (several at once, any mix)</p>
         <p className="text-xs text-gray-400 mb-4">
-          .xlsx is imported into staging. .pdf and .docx are parsed (OCR for scans) and indexed for search. Up to 50 MB;
-          files are verified (signature, structure, size) before they are stored.
+          .xlsx goes to staging (the first one in this import, each further one in its own import). .pdf and .docx are
+          parsed (OCR for scans) and indexed for search. Up to 50 MB each; files are verified (signature, structure,
+          size) before they are stored.
         </p>
         <label
           className={`inline-block px-4 py-2 bg-white border border-gray-300 rounded-lg text-xs font-semibold text-gray-700 shadow-sm ${
             disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer hover:bg-gray-50'
           }`}
         >
-          Select file
+          Select files
           <input
             type="file"
+            multiple
             className="hidden"
             accept=".xlsx,.pdf,.docx"
             disabled={disabled}
@@ -82,6 +86,21 @@ export default function Step2Upload({
             </Link>{' '}
             to make them searchable.
           </p>
+        </div>
+      )}
+
+      {extraJobs.length > 0 && (
+        <div className="bg-blue-50 border border-blue-200 rounded-xl p-4 text-sm space-y-1">
+          <p className="text-xs text-gray-700">
+            Additional spreadsheets were uploaded as separate imports. Open each to map and approve it:
+          </p>
+          {extraJobs.map((j) => (
+            <div key={j.id}>
+              <Link href={`/import/wizard/${j.id}`} className="underline font-semibold text-blue-700 text-xs">
+                {j.title}
+              </Link>
+            </div>
+          ))}
         </div>
       )}
 
