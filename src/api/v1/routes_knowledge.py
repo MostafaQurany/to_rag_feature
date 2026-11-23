@@ -16,7 +16,9 @@ from src.knowledge.chunker import chunker
 from src.knowledge.embeddings import EmbeddingDimensionError
 from src.knowledge.hybrid_retriever import retriever
 from src.knowledge.indexing import insert_chunks
-from src.knowledge.structured_query import is_arabic, try_structured_answer
+from src.knowledge.structured_query import is_arabic, looks_analytical, try_structured_answer
+from src.knowledge.suggestions import build_suggestions
+from src.knowledge.summarize import looks_like_summary, summarize_documents
 from src.knowledge.synthesis import CitedAnswer, synthesizer
 from src.parsers import get_parser_for_file
 from src.storage.file_store import file_store
@@ -104,6 +106,17 @@ async def query_knowledge_base(
     db: AsyncSession = Depends(get_db_session),
 ) -> Any:
     """Exact SQL for counts/sums/extremes/filters; otherwise hybrid search answered with citations."""
+    if looks_like_summary(req.query):
+        summary = await summarize_documents(db, current_user.tenant_id, arabic=is_arabic(req.query))
+        if summary is not None:
+            return CitedAnswer(
+                query=req.query,
+                answer=summary.answer,
+                citations=summary.citations,
+                is_grounded=True,
+                method="document_summary",
+                note=summary.note,
+            )
     exact = await try_structured_answer(db, current_user.tenant_id, req.query)
     if exact is not None:
         return CitedAnswer(
@@ -128,14 +141,26 @@ async def query_knowledge_base(
             detail=f"Search backend unavailable: {exc}",
         ) from exc
     answer = await synthesizer.answer_question(query=req.query, context_chunks=chunks)
-    if answer.is_grounded and any("sheet" in c.provenance for c in chunks):
+    # Only warn when the question needs the whole table (counts, "all rows", ...) and exact SQL declined:
+    # a plain lookup of one record is fully answered by its top matches and needs no caveat.
+    if answer.is_grounded and looks_analytical(req.query) and any("sheet" in c.provenance for c in chunks):
         n = len(chunks)
         answer.note = (
-            f"هذه الإجابة مبنية على أفضل {n} مقاطع فقط من الجدول وقد لا تشمل كل السجلات."
+            f"هذه الإجابة من أقرب {n} صفوف فقط وقد لا تشمل كل السجلات. لحصر كل السجلات اسأل مثلاً: «كم عدد ...؟» أو «اعرض كل ...»."
             if is_arabic(req.query)
-            else f"Based on the top {n} matching rows only; it may not cover every record."
+            else f"Based on the {n} closest rows only; it may not cover every record. To cover all records ask e.g. 'how many ...' or 'list all ...'."
         )
     return answer
+
+
+@router.get("/suggestions", response_model=list[str])
+async def suggested_questions(
+    lang: str = "ar",
+    current_user: TokenData = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Questions built from this tenant's own documents, schemas and records (empty when it has none)."""
+    return await build_suggestions(db, current_user.tenant_id, arabic=lang != "en")
 
 
 @router.post("/index-text", response_model=IndexResponse, status_code=status.HTTP_201_CREATED)

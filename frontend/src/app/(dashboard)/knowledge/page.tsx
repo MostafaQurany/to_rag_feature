@@ -1,5 +1,6 @@
 'use client';
 
+import RichAnswer from '@/components/RichAnswer';
 import React, { useEffect, useState } from 'react';
 import {
   ApiError,
@@ -11,6 +12,7 @@ import {
   unpublishFile,
   uploadDocument,
   indexFile,
+  getSuggestions,
   type Citation,
   type KnowledgeFile,
 } from '@/lib/api';
@@ -25,12 +27,6 @@ interface SearchResult {
   note?: string | null;
   asked_at: string;
 }
-
-const SUGGESTIONS = [
-  'ما هي شروط السداد المبكر للتمويل؟',
-  'ما هي المستندات المطلوبة لمنح القرض للشركات؟',
-  'ما هي نسبة الفائدة المعتمدة والحد الأقصى للتمويل؟',
-];
 
 function describeError(err: unknown): string {
   if (err instanceof ApiError) {
@@ -51,6 +47,15 @@ export default function KnowledgePage() {
   const [docBusy, setDocBusy] = useState(false);
   const [docError, setDocError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [suggestions, setSuggestions] = useState<string[]>([]);
+
+  const refreshSuggestions = async () => {
+    try {
+      setSuggestions(await getSuggestions('ar'));
+    } catch {
+      setSuggestions([]); // suggestions are a convenience: never block the page on them
+    }
+  };
 
   const refreshFiles = async () => {
     try {
@@ -58,10 +63,16 @@ export default function KnowledgePage() {
     } catch (err) {
       setDocError(describeError(err));
     }
+    void refreshSuggestions(); // files changed (upload, publish, revoke, delete): the questions follow
   };
 
   useEffect(() => {
     let cancelled = false;
+    getSuggestions('ar')
+      .then((q) => {
+        if (!cancelled) setSuggestions(q);
+      })
+      .catch(() => undefined);
     listKnowledgeFiles()
       .then((f) => {
         if (!cancelled) setFiles(f);
@@ -255,8 +266,11 @@ export default function KnowledgePage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 pt-1 text-xs text-gray-500">
-          <span className="font-semibold text-gray-400">أسئلة مقترحة:</span>
-          {SUGGESTIONS.map((s) => (
+          <span className="font-semibold text-gray-400">أسئلة مقترحة من ملفاتك:</span>
+          {suggestions.length === 0 && (
+            <span className="text-gray-400">ارفع مستندات وانشرها، أو اعتمد ملف بيانات، لتظهر أسئلة مبنية عليها.</span>
+          )}
+          {suggestions.map((s) => (
             <button
               key={s}
               onClick={() => {
@@ -313,7 +327,7 @@ export default function KnowledgePage() {
                   غير موثق: لا توجد معلومات كافية في المستندات المعتمدة.
                 </div>
               )}
-              <div className="whitespace-pre-line">{res.answer}</div>
+              <RichAnswer text={res.answer} />
             </div>
 
             {res.note && (

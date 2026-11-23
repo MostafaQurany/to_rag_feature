@@ -111,3 +111,23 @@ def test_the_quote_decides_whether_a_limit_is_a_floor_or_a_ceiling():
     ar = [PolicyChunk("p.docx", 1, "الحد الأقصى لمدة التمويل هو 60 شهراً.")]
     arabic = MockLLMProvider(json.dumps({"rules": [_rule("duration_months", "min_value", "60", "الحد الأقصى لمدة التمويل هو 60 شهراً.")]}))
     assert [(r.rule, r.value) for r in asyncio.run(extract_policy_rules(arabic, FIELDS, ar))] == [("max_value", "60")]
+
+
+def test_summary_questions_are_recognised_and_long_text_is_sampled_end_to_end():
+    from src.knowledge.summarize import _evenly, looks_like_summary
+
+    for q in (
+        "انا رفعتلك فيلات كتير عايز ملخصهم و محتوي كل واحد فيهم",
+        "لخص لي المستندات",
+        "Summarize each file",
+        "give me an overview of every document",
+    ):
+        assert looks_like_summary(q), q
+    for q in ("ما نسبة الفائدة في عقد ليلى؟", "What is the document issuance fee?", "how many records are there"):
+        assert not looks_like_summary(q), q
+
+    text = "".join(f"[{i:04d}]" for i in range(3000))  # 18,000 chars
+    cut = _evenly(text, 7000)
+    assert len(cut) <= 7100
+    assert cut.startswith("[0000]") and "[2999]" in text and cut.count("...") == 4
+    assert _evenly("short", 7000) == "short"

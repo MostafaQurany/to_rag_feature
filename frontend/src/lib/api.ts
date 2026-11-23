@@ -545,6 +545,10 @@ export interface KnowledgeFile {
 }
 
 export const listKnowledgeFiles = () => apiFetch<KnowledgeFile[]>('/knowledge/files');
+
+/** Questions built from this company's own documents, schemas and records. */
+export const getSuggestions = (lang: 'ar' | 'en' = 'ar') =>
+  apiFetch<string[]>(`/knowledge/suggestions?lang=${lang}`);
 export const indexFile = (id: string) =>
   apiFetch<{ chunks: number }>(`/knowledge/files/${id}/index`, { method: 'POST' });
 export const publishFile = (id: string) =>
