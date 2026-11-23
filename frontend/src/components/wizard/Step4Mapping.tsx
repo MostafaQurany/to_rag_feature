@@ -21,6 +21,9 @@ export default function Step4Mapping({
   ambiguous,
   resolved,
   references,
+  notice,
+  onUseFileSchema,
+  canCreateSchema,
   ruleSuggestions,
   acceptedRules,
   onToggleRule,
@@ -37,6 +40,9 @@ export default function Step4Mapping({
   ambiguous: Record<string, string[]>;
   resolved: Set<string>;
   references: Record<string, { schema: string; field: string }>;
+  notice: string | null;
+  onUseFileSchema: () => void;
+  canCreateSchema: boolean;
   ruleSuggestions: RuleSuggestion[];
   acceptedRules: Set<string>;
   onToggleRule: (field: string) => void;
@@ -66,10 +72,28 @@ export default function Step4Mapping({
         </p>
       )}
 
+      {notice && (
+        <p className="p-3 bg-blue-50 border border-blue-200 text-blue-900 rounded-lg text-xs">{notice}</p>
+      )}
+
       {unmappedRequired.length > 0 && (
-        <p role="alert" className="p-3 bg-amber-50 border border-amber-200 text-amber-900 rounded-lg text-xs">
-          Required fields not mapped yet: <b>{unmappedRequired.join(', ')}</b>
-        </p>
+        <div role="alert" className="p-3 bg-amber-50 border border-amber-200 text-amber-900 rounded-lg text-xs space-y-2">
+          <div>
+            Required fields not mapped yet: <b>{unmappedRequired.join(', ')}</b>. This file has no column for
+            {unmappedRequired.length > 1 ? ' them' : ' it'}, so this schema does not fit it.
+          </div>
+          {canCreateSchema ? (
+            <button
+              type="button"
+              onClick={onUseFileSchema}
+              className="px-3 py-1.5 rounded-lg bg-amber-600 text-white font-semibold"
+            >
+              Create a schema from this file&apos;s columns
+            </button>
+          ) : (
+            <div>Ask an administrator to create a schema for this file, or pick another schema above.</div>
+          )}
+        </div>
       )}
 
       {ruleSuggestions.length > 0 && (

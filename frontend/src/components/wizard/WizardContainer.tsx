@@ -90,6 +90,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
   const [error, setError] = useState<string | null>(null);
   const [indexedDocs, setIndexedDocs] = useState<KnowledgeFile[]>([]);
   const [extraJobs, setExtraJobs] = useState<{ id: string; title: string }[]>([]);
+  const [schemaNotice, setSchemaNotice] = useState<string | null>(null);
   const [refs, setRefs] = useState<Record<string, { schema: string; field: string }>>({});
   const [ruleSuggestions, setRuleSuggestions] = useState<RuleSuggestion[]>([]);
   const [acceptedRules, setAcceptedRules] = useState<Set<string>>(new Set());
@@ -172,7 +173,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
   };
 
   const loadSuggestions = useCallback(
-    async (schema: string, headers: string[], sampleRows: Record<string, unknown>[] = []) => {
+    async (schema: string, headers: string[], sampleRows: Record<string, unknown>[] = []): Promise<Record<string, string>> => {
       const res = await suggestMapping(schema, headers, sampleRows);
       const next: Record<string, string> = {};
       const conf: Record<string, number> = {};
@@ -208,6 +209,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
       } else {
         setRuleSuggestions([]);
       }
+      return next;
     },
     [isAdmin],
   );
@@ -268,7 +270,17 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
         }
         setSchemas(list);
         setSchemaId(chosen);
-        await loadSuggestions(chosen, currentSheet.headers, rows);
+        const mapped = await loadSuggestions(chosen, currentSheet.headers, rows);
+        const picked = list.find((s) => s.id === chosen);
+        const missing = (picked?.fields ?? [])
+          .filter((f) => f.is_required && !Object.values(mapped).includes(f.field_name))
+          .map((f) => f.field_name);
+        if (missing.length && isAdmin) {
+          // no existing schema can take this file (a required field has no column): build one from it
+          await buildFileSchema(
+            `No existing schema fits this file (${picked?.name} needs ${missing.join(', ')}).`,
+          );
+        }
         goto(4);
       } else if (step === 4) {
         if (!job || !schemaId || !currentSheet) return;
@@ -320,6 +332,17 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
         }
       }
     });
+
+  /** Create a schema from the current sheet's columns and switch to it. */
+  const buildFileSchema = async (reason: string) => {
+    if (!currentSheet) return;
+    const base = (job?.files[0]?.file_name ?? title ?? 'Imported data').replace(/\.[^.]+$/, '');
+    const created = await schemaFromFile(base || 'Imported data', columnsOf(currentSheet));
+    setSchemas((prev) => [...prev, created]);
+    setSchemaId(created.id);
+    await loadSuggestions(created.id, currentSheet.headers, currentSheet.preview_rows);
+    setSchemaNotice(`${reason} A new schema "${created.name}" was created from the file's columns.`);
+  };
 
   const onRemoveFile = (file: JobFile) =>
     run(async () => {
@@ -513,6 +536,11 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
               unmappedRequired={unmappedRequired}
               targetFields={currentSchema?.fields ?? []}
               references={refs}
+              notice={schemaNotice}
+              onUseFileSchema={() =>
+                run(() => buildFileSchema('You chose to build a schema from this file.'))
+              }
+              canCreateSchema={isAdmin}
               ruleSuggestions={ruleSuggestions}
               acceptedRules={acceptedRules}
               onToggleRule={(f) =>
