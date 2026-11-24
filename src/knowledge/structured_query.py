@@ -104,6 +104,24 @@ def looks_analytical(question: str) -> bool:
     return bool(_ANALYTIC_RE.search(question))
 
 
+def mentions_catalog(question: str, catalog: Catalog) -> bool:
+    """True when the question names one of the tenant's schemas or fields ("amount for any client").
+
+    Such a question is about the tenant's table data even without a word like "total" or "how many",
+    so it goes to the planner, which can still decline and let retrieval handle it.
+    """
+    low = question.casefold()
+    for schema_name, entry in catalog.items():
+        if schema_name.casefold() in low:
+            return True
+        for field_name in entry["fields"]:
+            if len(field_name) >= 4 and re.search(
+                rf"(?<![a-z0-9_]){re.escape(field_name.casefold())}(?![a-z0-9_])", low
+            ):
+                return True
+    return False
+
+
 def is_arabic(text: str) -> bool:
     return bool(_ARABIC_RE.search(text))
 
@@ -341,6 +359,13 @@ async def execute_spec(
         agg_fns: dict[str, Any] = {"sum": func.sum, "avg": func.avg, "min": func.min, "max": func.max}
         agg = agg_fns[spec.op](col)
         value = (await db.execute(select(agg).where(where))).scalar_one()
+        if value is None and total > 0:
+            text = (
+                f"يوجد {total} سجل في {name}{scope}، لكن لا توجد قيمة في الحقل {spec.field} لأي منها."
+                if arabic
+                else f"There are {total} {name} records{scope}, but none has a value in '{spec.field}'."
+            )
+            return StructuredAnswer(answer=text, citations=[], note=_method_note(arabic))
         if value is None or total == 0:
             text = (
                 f"لا توجد سجلات {name}{scope} لحساب النتيجة."
@@ -446,9 +471,9 @@ async def try_structured_answer(
     llm: BaseLLMProvider | None = None,
 ) -> StructuredAnswer | None:
     """Return an exact answer, or None so the caller falls back to document retrieval."""
-    if not looks_analytical(question):
-        return None
     catalog = await load_catalog(db, tenant_id)
+    if not catalog or not (looks_analytical(question) or mentions_catalog(question, catalog)):
+        return None
     spec = await plan_query(question, catalog, llm)
     if spec is None:
         return None

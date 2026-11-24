@@ -354,9 +354,12 @@ class SchemaFromFileRequest(BaseModel):
     columns: list[NewColumn] = Field(min_length=1, max_length=200)
 
 
-def _fields_for(columns: list[NewColumn], taken: set[str]) -> list[tuple[NewColumn, SchemaFieldInput]]:
+def _fields_for(
+    columns: list[NewColumn], taken: set[str], positions: list[int] | None = None
+) -> list[tuple[NewColumn, SchemaFieldInput]]:
     out: list[tuple[NewColumn, SchemaFieldInput]] = []
-    for position, col in enumerate(columns, start=1):
+    for i, col in enumerate(columns):
+        position = positions[i] if positions else i + 1  # column number in the file (for unnamed columns)
         name = slug_field_name(col.source_column, taken, position)
         taken.add(name)
         dtype, precision, scale = infer_type(col.sample_values)
@@ -410,7 +413,23 @@ async def extend_schema(
             if ref not in known:
                 raise HTTPException(status_code=422, detail=f"Reference {ref[0]}.{ref[1]} does not exist.")
     created: list[CreatedField] = []
-    for col, field in _fields_for(req.columns, taken):
+    # A column whose name already is a field of this schema is that field: creating "amount_2" next to
+    # "amount" would split one column's values across two fields (and make sums over "amount" empty).
+    existing = {f.field_name: f for f in schema_def.fields}
+    claimed: set[str] = set()
+    to_create: list[NewColumn] = []
+    create_positions: list[int] = []
+    for position, col in enumerate(req.columns, start=1):
+        base = slug_field_name(col.source_column, set(), position)
+        if base in existing and base not in claimed and not col.references_schema:
+            claimed.add(base)
+            created.append(
+                CreatedField(source_column=col.source_column, field_name=base, data_type=existing[base].data_type)
+            )
+        else:
+            to_create.append(col)
+            create_positions.append(position)
+    for col, field in _fields_for(to_create, taken, create_positions):
         db.add(SchemaField(schema_id=schema_def.id, **field.model_dump()))
         created.append(
             CreatedField(source_column=col.source_column, field_name=field.field_name, data_type=field.data_type)
@@ -427,6 +446,38 @@ async def schema_from_file(
 ) -> Any:
     """Create a schema from a spreadsheet's columns (no key, nothing required) when none fits."""
     fields = [f for _, f in _fields_for(req.columns, set())]
+    wanted = {f.field_name for f in fields}
+    for existing in await _tenant_schemas(db, current_user.tenant_id):
+        if (
+            existing.name == req.name
+            and existing.description == FROM_FILE_DESCRIPTION
+            and {f.field_name for f in existing.fields} == wanted
+        ):
+            # the same file imported again: reuse the schema instead of stacking another version of it
+            return SchemaResponse(
+                id=str(existing.id),
+                name=existing.name,
+                description=existing.description,
+                version=existing.version,
+                fields=[
+                    SchemaFieldSummary(
+                        field_name=f.field_name,
+                        data_type=f.data_type,
+                        is_required=f.is_required,
+                        precision=f.precision,
+                        scale=f.scale,
+                        is_key=f.is_key,
+                        validation_regex=f.validation_regex,
+                        min_value=f.min_value,
+                        max_value=f.max_value,
+                        allowed_values=f.allowed_values,
+                        rule_sources=f.rule_sources,
+                        references_schema=f.references_schema,
+                        references_field=f.references_field,
+                    )
+                    for f in existing.fields
+                ],
+            )
     return await create_schema(
         CreateSchemaRequest(name=req.name, description=FROM_FILE_DESCRIPTION, fields=fields),
         current_user,

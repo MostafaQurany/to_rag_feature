@@ -51,7 +51,7 @@ async def test_extend_schema_and_create_schema_from_file() -> None:
         made = {c["source_column"]: c for c in res.json()}
         assert made["Principal (EGP)"]["field_name"] == "principal_egp"
         assert made["Principal (EGP)"]["data_type"] == "NUMERIC"
-        assert made["Customer Id"]["field_name"] == "customer_id_2"  # no clash with the existing field
+        assert made["Customer Id"]["field_name"] == "customer_id"  # the column IS that field: reused, not duplicated
         assert made["الاسم"]["field_name"] == "column_3"
         listed = {s["id"]: s for s in (await client.get("/api/v1/schemas", headers=h)).json()}
         assert {f["field_name"] for f in listed[sid]["fields"]} >= {"customer_id", "principal_egp", "column_3"}
@@ -328,3 +328,29 @@ async def test_policy_rules_are_stored_with_their_source_and_contradictions_reje
             headers=h,
         )
         assert wrong.status_code == 422  # a number limit on a text field
+
+
+@pytest.mark.asyncio
+async def test_retrying_an_import_never_duplicates_schemas_or_fields() -> None:
+    cols = [
+        {"source_column": "Record ID", "sample_values": ["R1"]},
+        {"source_column": "Amount", "sample_values": ["10.50", "20.00"]},
+    ]
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        h = await _register(client)
+        first = await client.post("/api/v1/schemas/from-file", json={"name": "Tx file", "columns": cols}, headers=h)
+        again = await client.post("/api/v1/schemas/from-file", json={"name": "Tx file", "columns": cols}, headers=h)
+        assert first.status_code == again.status_code == 201
+        assert again.json()["id"] == first.json()["id"] and again.json()["version"] == 1  # same schema, no v2
+
+        # a column that already has its field is mapped to it, not to a "_2" copy
+        extended = await client.post(
+            f"/api/v1/schemas/{first.json()['id']}/extend", json={"columns": cols}, headers=h
+        )
+        assert {c["source_column"]: c["field_name"] for c in extended.json()} == {
+            "Record ID": "record_id",
+            "Amount": "amount",
+        }
+        fields = [f["field_name"] for s in (await client.get("/api/v1/schemas", headers=h)).json()
+                  if s["id"] == first.json()["id"] for f in s["fields"]]
+        assert sorted(fields) == ["amount", "record_id"]

@@ -170,3 +170,38 @@ async def test_tenant_isolation_and_http_route() -> None:
         res = await execute_spec(db, tenant_b, QuerySpec(structured=True, schema_name="Txn", op="count"), cat_a)
         assert "0 Txn" in res.answer
     assert Decimal("1605.59") == sum(Decimal(a) for a in AMOUNTS)
+
+
+@pytest.mark.asyncio
+async def test_questions_that_name_a_field_reach_exact_sql_and_empty_fields_are_reported_honestly() -> None:
+    from src.knowledge.structured_query import mentions_catalog
+
+    tenant_id, _ = await _tenant_with_txns()
+    async with tenant_context(tenant_id) as db:
+        cat = await load_catalog(db, tenant_id)
+        assert mentions_catalog("amount for any client", cat)  # a field name, no "total"/"how many" needed
+        assert mentions_catalog("show me the Txn data", cat)  # a schema name
+        assert not mentions_catalog("what is the early repayment clause", cat)
+        assert not mentions_catalog("tell me about amounts", cat)  # "amounts" is not the field "amount"
+
+        answer = await try_structured_answer(
+            db, tenant_id, "amount for any client",
+            MockLLMProvider(json.dumps({"structured": True, "schema_name": "Txn", "op": "sum", "field": "amount",
+                                        "filters": [], "order_by": None, "order": "desc", "limit": 20})),
+        )
+        assert answer is not None and "1605.59" in answer.answer
+
+        # records exist but the field is empty for all of them: say that, not "no records"
+        empty = await execute_spec(
+            db, tenant_id, QuerySpec(structured=True, schema_name="Txn", op="sum", field="amount",
+                                     filters=[{"field": "customer", "op": "=", "value": "C-2"}]), cat,
+        )
+        assert "none has a value" not in empty.answer  # these rows do have amounts: no false "empty" message
+    async with tenant_context(tenant_id) as db:
+        from sqlalchemy import update as sa_update
+        await db.execute(sa_update(Entity).where(Entity.tenant_id == uuid.UUID(tenant_id)).values(
+            attributes={"record_id": "X", "customer": "C-1"}))
+    async with tenant_context(tenant_id) as db:
+        cat = await load_catalog(db, tenant_id)
+        res = await execute_spec(db, tenant_id, QuerySpec(structured=True, schema_name="Txn", op="sum", field="amount"), cat)
+        assert "5 Txn records" in res.answer and "none has a value in 'amount'" in res.answer
