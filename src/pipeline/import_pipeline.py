@@ -300,7 +300,10 @@ async def _process(tenant_id: str, job_uuid: uuid.UUID) -> None:
             await _flag_duplicates(db, tenant_uuid, job_uuid, key_fields[0], fields, key_fields)
             await db.commit()
             identity = [f.field_name for f in fields if f.semantic_type == "eg_national_id" and not f.is_key]
-            if identity:
+            # only for a table of people: a row that links to another table (a guarantee of a contract)
+            # legitimately repeats the same person under several keys
+            is_person_table = not any(f.references_schema for f in fields)
+            if identity and is_person_table:
                 await _flag_identity_conflicts(db, tenant_uuid, job_uuid, schema_id, identity[0])
                 await db.commit()
         # finance pack: money checks against approved contracts, schedules and cheques

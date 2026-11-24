@@ -77,6 +77,8 @@ class ApprovalWorkflowService:
         db: AsyncSession, tenant_uuid: uuid.UUID, record: StagingRecord, fields: list[Any]
     ) -> dict[str, Any] | None:
         """Same rule as the import's identity pass, for one record whose key was just corrected."""
+        if any(f.references_schema for f in fields):
+            return None  # a link table (guarantees ...) repeats people by design; see the import's identity pass
         id_field = next((f.field_name for f in fields if f.semantic_type == "eg_national_id" and not f.is_key), None)
         mine = (record.normalized_payload or {}).get(id_field) if id_field else None
         if not id_field or not mine or not record.business_key_hash:
