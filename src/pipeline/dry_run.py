@@ -18,7 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.finance.normalize import build_loose_index, loose_key
-from src.parsers.excel_streamer import ExcelStreamParser
+from src.parsers.tables import table_parser
 from src.schemas.registry import SchemaFieldDTO
 from src.storage.models import Entity, SchemaDefinition
 from src.validation.deterministic import deterministic_validator, json_safe
@@ -44,8 +44,10 @@ class DryRunResult:
     warnings: list[str]
 
 
-def sample_rows(file_path: str, sheet_name: str | None, region: dict[str, Any] | None) -> list[dict[str, Any]]:
-    parser = ExcelStreamParser(batch_size=1_000)
+def sample_rows(
+    file_path: str, sheet_name: str | None, region: dict[str, Any] | None, file_name: str = ".xlsx"
+) -> list[dict[str, Any]]:
+    parser = table_parser(file_name, batch_size=1_000)
     rng = random.Random(0)
     kept: list[dict[str, Any]] = []
     seen = 0

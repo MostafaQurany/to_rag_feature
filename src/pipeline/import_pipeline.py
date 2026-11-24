@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.core.database import tenant_context
 from src.finance.checks import CHECKS_BY_SCHEMA, run_finance_checks
 from src.finance.normalize import build_loose_index, loose_key
-from src.parsers.excel_streamer import ExcelStreamParser
+from src.parsers.tables import table_parser
 from src.schemas.registry import SchemaFieldDTO, schema_registry
 from src.storage.file_store import file_store
 from src.storage.models import DocumentFile, Entity, ImportJob, SchemaDefinition, StagingRecord
@@ -132,7 +132,7 @@ async def _process(tenant_id: str, job_uuid: uuid.UUID) -> None:
         ref_values = await _load_reference_values(db, tenant_uuid, fields)
         loose_index: dict[tuple[str, str], dict[str, list[str]]] = {}  # built on the first unmatched value
 
-        parser = ExcelStreamParser(batch_size=BATCH_SIZE)
+        parser = table_parser(file_row.file_name, batch_size=BATCH_SIZE)  # .xlsx or .csv / .tsv
         local_file = await file_store.materialize(file_row.storage_path)
         with_formulas = await asyncio.to_thread(parser.has_formulas, local_file)
         # Column letters come from the first streamed row: opening the workbook a second time just to read

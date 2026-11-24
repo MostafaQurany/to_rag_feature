@@ -274,7 +274,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
       } else if (step === 2) {
         if (!job) return;
         const j = await refreshJob(job.id);
-        if (!j.files.length) throw new ApiError(0, 'Upload an .xlsx file first.');
+        if (!j.files.length) throw new ApiError(0, 'Upload an .xlsx or .csv file first.');
         const a = await analyzeJob(job.id);
         setAnalysis(a);
         // an import split from a workbook opens on its own table
@@ -439,7 +439,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
   /** pdf/docx -> document; xlsx -> spreadsheet. A PDF is also recognised by its signature. */
   const kindOf = async (file: File): Promise<'document' | 'spreadsheet' | null> => {
     const lower = file.name.toLowerCase();
-    if (lower.endsWith('.xlsx')) return 'spreadsheet';
+    if (lower.endsWith('.xlsx') || lower.endsWith('.csv') || lower.endsWith('.tsv')) return 'spreadsheet';
     if (lower.endsWith('.pdf') || lower.endsWith('.docx')) return 'document';
     const head = new TextDecoder().decode(await file.slice(0, 5).arrayBuffer());
     return head.startsWith('%PDF') ? 'document' : null;
@@ -468,7 +468,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
               setExtraJobs((prev) => [...prev, { id: extra.id, title: file.name }]);
             }
           } else {
-            failures.push(`${file.name}: unsupported type (use .xlsx, .pdf or .docx)`);
+            failures.push(`${file.name}: unsupported type (use .xlsx, .csv, .tsv, .pdf or .docx)`);
           }
         } catch (err) {
           failures.push(`${file.name}: ${message(err)}`);

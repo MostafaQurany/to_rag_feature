@@ -1,4 +1,4 @@
-"""Import Projects and Quarantined File Upload Router."""
+﻿"""Import Projects and Quarantined File Upload Router."""
 
 import asyncio
 import uuid
@@ -13,7 +13,7 @@ from sqlalchemy.orm import selectinload
 from src.api.v1.utils import parse_uuid
 from src.core.database import get_db_session
 from src.core.security import TokenData, get_current_user
-from src.parsers.excel_streamer import ExcelStreamParser
+from src.parsers.tables import is_table_file, table_parser
 from src.pipeline.dry_run import check_mapping, sample_rows
 from src.pipeline.import_pipeline import SPREADSHEET_TYPE, run_import_pipeline
 from src.schemas.mapping_memory import remember as remember_mapping
@@ -179,7 +179,7 @@ def _spreadsheet_of(job: ImportJob) -> DocumentFile:
     if not sheets:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Upload an .xlsx spreadsheet to this job first.",
+            detail="Upload an .xlsx or .csv spreadsheet to this job first.",
         )
     return sheets[0]
 
@@ -223,7 +223,7 @@ async def upload_file_to_quarantine(
         storage_path=storage_path,
         sha256_hash=sha256_hash,
         quarantine_status="CLEAN",  # all intake checks passed in save_quarantined_file
-        detected_type=SPREADSHEET_TYPE if name.lower().endswith(".xlsx") else "DOCUMENT",
+        detected_type=SPREADSHEET_TYPE if is_table_file(name) else "DOCUMENT",
     )
     db.add(doc_file)
     await db.commit()
@@ -339,10 +339,8 @@ async def analyze_job_file(
     job = await _load_job(db, current_user, job_id)
     file_row = _spreadsheet_of(job)
     local_file = await file_store.materialize(file_row.storage_path)
-    doc = await asyncio.to_thread(
-        ExcelStreamParser().parse_sync, local_file, str(file_row.id), file_row.file_name
-    )
-    parser = ExcelStreamParser()
+    parser = table_parser(file_row.file_name)
+    doc = await asyncio.to_thread(parser.parse_sync, local_file, str(file_row.id), file_row.file_name)
     has_formulas = await asyncio.to_thread(parser.has_formulas, local_file)
     formulas: list[dict[str, Any]] = []
     if has_formulas:
@@ -408,7 +406,7 @@ async def split_tables(
     job = await _load_job(db, current_user, job_id)
     file_row = _spreadsheet_of(job)
     local_file = await file_store.materialize(file_row.storage_path)
-    doc = await asyncio.to_thread(ExcelStreamParser().parse_sync, local_file, str(file_row.id), file_row.file_name)
+    doc = await asyncio.to_thread(table_parser(file_row.file_name).parse_sync, local_file, str(file_row.id), file_row.file_name)
     by_id = {str((t.region or {}).get("table_id")): t for t in doc.tables if t.region}
     unknown = [t for t in req.table_ids if t not in by_id]
     if unknown:
@@ -498,7 +496,7 @@ async def dry_run_job(
     fields = await schema_registry.get_field_dtos(schema_uuid, db)
     region = req.region or (job.config or {}).get("region")
     local_file = await file_store.materialize(file_row.storage_path)
-    rows = await asyncio.to_thread(sample_rows, local_file, req.sheet_name, region)
+    rows = await asyncio.to_thread(sample_rows, local_file, req.sheet_name, region, file_row.file_name)
     result = await check_mapping(db, current_user.tenant_id, rows, req.mapping, fields)
     return DryRunResponse(
         rows_checked=result.rows_checked,
@@ -538,7 +536,7 @@ async def process_job(
 
     region = req.region or (job.config or {}).get("region")
     headers = await asyncio.to_thread(
-        ExcelStreamParser().read_headers, await file_store.materialize(file_row.storage_path), req.sheet_name, region
+        table_parser(file_row.file_name).read_headers, await file_store.materialize(file_row.storage_path), req.sheet_name, region
     )
     unknown_sources = [src for src in req.mapping if src not in headers]
     unknown_targets = [t for t in req.mapping.values() if t not in field_names]

@@ -51,9 +51,9 @@ export default function Step2Upload({
       >
         <p className="text-sm font-semibold text-gray-700 mb-1">Drag and drop files here, or browse (several at once, any mix)</p>
         <p className="text-xs text-gray-400 mb-4">
-          .xlsx goes to staging (the first one in this import, each further one in its own import). .pdf and .docx are
-          parsed (OCR for scans) and indexed for search. Up to 50 MB each; files are verified (signature, structure,
-          size) before they are stored.
+          .xlsx, .csv and .tsv go to staging (the first one in this import, each further one in its own import); use
+          .csv for tables larger than Excel&apos;s 1,048,576 rows. .pdf and .docx are parsed (OCR for scans) and
+          indexed for search. Files are verified (signature, structure, size) before they are stored.
         </p>
         <label
           className={`inline-block px-4 py-2 bg-white border border-gray-300 rounded-lg text-xs font-semibold text-gray-700 shadow-sm ${
@@ -65,7 +65,7 @@ export default function Step2Upload({
             type="file"
             multiple
             className="hidden"
-            accept=".xlsx,.pdf,.docx"
+            accept=".xlsx,.csv,.tsv,.pdf,.docx"
             disabled={disabled}
             onChange={(e) => {
               pick(e.target.files);

@@ -13,6 +13,7 @@ from typing import Any
 import openpyxl
 
 from src.parsers.base import BaseDocumentParser, ParsedDocument, ParsedTable
+from src.parsers.fast_xlsx import FastXlsxReader, UnsupportedWorkbook
 from src.parsers.sheet_profiler import TableRegion, profile_sheet, skip_reason
 
 # <f>, <f t=...> and namespace-prefixed forms such as <x:f>
@@ -82,11 +83,37 @@ class ExcelStreamParser(BaseDocumentParser):
                 return t
         return next((t for t in found if t.kind == "records"), None)
 
+    @staticmethod
+    def _region_rows(sheet: Any, region: TableRegion, fast_path: str | None) -> Iterator[tuple[int, tuple[Any, ...]]]:
+        """(row number, cells) of a region: the fast zip/XML reader, openpyxl when it cannot.
+
+        FastXlsxReader returns exactly what openpyxl returns (parity-tested); on a construct it does not
+        support it raises, and reading continues with openpyxl from the next row, so no row is lost or read twice.
+        """
+        next_row = region.data_start
+        max_row, min_col, max_col = region.end_row, region.first_col + 1, region.last_col + 1
+        if fast_path is not None:
+            try:
+                with FastXlsxReader(fast_path) as reader:
+                    fast = reader.iter_rows(sheet.title, min_row=next_row, max_row=max_row, min_col=min_col, max_col=max_col)
+                    for i, row in enumerate(fast, start=next_row):
+                        yield i, tuple(row)
+                        next_row = i + 1
+                return
+            except UnsupportedWorkbook:
+                pass  # fall through to openpyxl from next_row
+        if region.end_row is not None and next_row > region.end_row:
+            return
+        rows = sheet.iter_rows(min_row=next_row, max_row=max_row, min_col=min_col, max_col=max_col, values_only=True)
+        for i, row in enumerate(rows, start=next_row):
+            yield i, tuple(row)
+
     def _iter_sheet(
         self,
         sheet: Any,
         region: TableRegion | None = None,
         skipped: list[dict[str, Any]] | None = None,
+        fast_path: str | None = None,
     ) -> Iterator[tuple[int, list[str], tuple[Any, ...], bool]]:
         """Yield (row_idx, headers, row, is_header).
 
@@ -108,15 +135,8 @@ class ExcelStreamParser(BaseDocumentParser):
         width = region.last_col - region.first_col + 1
         start = region.data_start
         yield (region.header_rows[-1] if region.header_rows else start), region.headers, (), True
-        rows = sheet.iter_rows(
-            min_row=start,
-            max_row=region.end_row,
-            min_col=region.first_col + 1,
-            max_col=region.last_col + 1,
-            values_only=True,
-        )
-        for row_idx, row in enumerate(rows, start=start):
-            row = tuple(row) + (None,) * (width - len(row))
+        for row_idx, row in self._region_rows(sheet, region, fast_path):
+            row = row + (None,) * (width - len(row))
             if _is_empty_row(row):
                 continue
             reason = skip_reason(row, width)
@@ -229,7 +249,7 @@ class ExcelStreamParser(BaseDocumentParser):
                 formula_rows = self._iter_sheet(wb_f[sheet.title], resolved)
             pending_formula = next(formula_rows, None)
             batch: list[dict[str, Any]] = []
-            for row_idx, headers, row, is_header in self._iter_sheet(sheet, resolved, skipped):
+            for row_idx, headers, row, is_header in self._iter_sheet(sheet, resolved, skipped, fast_path=file_path):
                 formula_item = None
                 if wb_f is not None:
                     # Align by row number: a never-calculated formula row can look empty in the
@@ -289,7 +309,7 @@ class ExcelStreamParser(BaseDocumentParser):
                     # whole table and not on its first rows; fixed seed keeps the analysis repeatable
                     sample: list[tuple[Any, ...]] = []
                     rng = random.Random(0)
-                    for row_idx, hdrs, row, is_header in self._iter_sheet(sheet, region, skipped):
+                    for row_idx, hdrs, row, is_header in self._iter_sheet(sheet, region, skipped, fast_path=file_path):
                         if is_header:
                             continue
                         total_rows += 1

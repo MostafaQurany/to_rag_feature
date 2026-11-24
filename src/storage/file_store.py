@@ -24,6 +24,8 @@ MAGIC_SIGNATURES = {
     "xlsx": b"PK\x03\x04",
 }
 
+TEXT_TABLE_EXTENSIONS = {"csv", "tsv"}  # delimited text tables (no magic bytes; checked as text)
+
 # Entry that must exist inside the OOXML zip for each extension
 OOXML_REQUIRED_ENTRY = {
     "xlsx": "xl/workbook.xml",
@@ -101,8 +103,22 @@ class SecureFileStore:
     def validate_magic_bytes(self, content: bytes, file_name: str) -> str:
         """Validate actual file signature matches allowed extension."""
         ext = file_name.rsplit(".", 1)[-1].lower() if "." in file_name else ""
+        if ext in TEXT_TABLE_EXTENSIONS:
+            # delimited text has no signature: it must look like text (no NUL bytes, decodes as UTF-8 or the
+            # Arabic Windows code page); an executable or archive renamed to .csv fails here
+            head = content[:CHUNK_SIZE]
+            if b"\x00" in head:
+                raise _bad_request(f"Security violation: .{ext} file contains binary data")
+            for encoding in ("utf-8", "cp1256"):
+                try:
+                    head.decode(encoding)
+                    return ext
+                except UnicodeDecodeError as exc:
+                    if encoding == "utf-8" and exc.start >= len(head) - 4:
+                        return ext  # a multi-byte character cut at the end of the first chunk
+            raise _bad_request(f"File is not a readable .{ext} text table")
         if ext not in MAGIC_SIGNATURES:
-            raise _bad_request(f"Unsupported file format '.{ext}'. Allowed: PDF, XLSX, DOCX")
+            raise _bad_request(f"Unsupported file format '.{ext}'. Allowed: PDF, XLSX, DOCX, CSV, TSV")
 
         if not content.startswith(MAGIC_SIGNATURES[ext]):
             raise _bad_request(
