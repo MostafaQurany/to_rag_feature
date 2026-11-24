@@ -13,6 +13,7 @@ from sqlalchemy import text
 
 from src.api.v1.routes_auth import router as auth_router
 from src.api.v1.routes_entities import router as entities_router
+from src.api.v1.routes_finance import router as finance_router
 from src.api.v1.routes_knowledge import router as knowledge_router
 from src.api.v1.routes_projects import router as projects_router
 from src.api.v1.routes_schemas import router as schemas_router
@@ -54,6 +55,7 @@ app.include_router(staging_router, prefix="/api/v1")
 app.include_router(knowledge_router, prefix="/api/v1")
 app.include_router(entities_router, prefix="/api/v1")
 app.include_router(settings_router, prefix="/api/v1")
+app.include_router(finance_router, prefix="/api/v1")
 
 
 @app.get("/", include_in_schema=False)

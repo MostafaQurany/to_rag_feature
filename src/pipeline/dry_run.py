@@ -17,6 +17,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.finance.normalize import build_loose_index, loose_key
 from src.parsers.excel_streamer import ExcelStreamParser
 from src.schemas.registry import SchemaFieldDTO
 from src.storage.models import Entity, SchemaDefinition
@@ -81,6 +82,22 @@ async def _known_references(
     return {v for v in res.scalars() if v is not None}
 
 
+async def _all_references(db: AsyncSession, tenant_id: str, f: SchemaFieldDTO) -> set[str]:
+    if not f.references_schema or not f.references_field:
+        return set()
+    attr = Entity.attributes[f.references_field].astext
+    res = await db.execute(
+        select(attr)
+        .join(SchemaDefinition, SchemaDefinition.id == Entity.schema_id)
+        .where(
+            Entity.tenant_id == uuid.UUID(tenant_id),
+            Entity.is_current.is_(True),
+            SchemaDefinition.name == f.references_schema,
+        )
+    )
+    return {v for v in res.scalars() if v is not None}
+
+
 async def check_mapping(
     db: AsyncSession,
     tenant_id: str,
@@ -111,8 +128,13 @@ async def check_mapping(
         if f.references_schema and f.references_field:
             values = {str(v) for _, _, v in normalized if v is not None}
             known = await _known_references(db, tenant_id, f, values)
+            loose: dict[str, list[str]] | None = None
             for row_idx, raw, value in normalized:
                 if value is not None and str(value) not in known:
+                    if loose is None:  # same rule as the import: one stored ID written differently is linked
+                        loose = build_loose_index(await _all_references(db, tenant_id, f))
+                    if len(loose.get(loose_key(value), [])) == 1:
+                        continue
                     check.failed += 1
                     if len(check.examples) < 5:
                         check.examples.append(

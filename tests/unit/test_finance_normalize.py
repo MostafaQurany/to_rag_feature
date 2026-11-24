@@ -35,6 +35,16 @@ def test_statuses_map_to_one_canonical_value() -> None:
     assert unknown.problem and unknown.error_type == "UNKNOWN_VALUE" and unknown.severity == "CRITICAL"
 
 
+def test_loose_key_and_masking() -> None:
+    from src.finance.normalize import build_loose_index, loose_key
+    from src.finance.portfolio import mask
+
+    assert {loose_key(v) for v in ("CUST-001", "cust 001", "CUST_1", "‏CUST001")} == {"CUST1"}
+    index = build_loose_index({"CUST-001", "CUST-010"})
+    assert index[loose_key("cust001")] == ["CUST-001"] and loose_key("CUST-10") != loose_key("CUST-1")
+    assert mask("29001011234567") == "••••••••••4567" and mask(None) is None
+
+
 def test_validator_uses_semantic_type() -> None:
     status = SchemaFieldDTO(field_name="status", data_type="STRING", semantic_type="cheque_status")
     assert deterministic_validator.validate_field(1, status, "محصل") == ("cleared", [])

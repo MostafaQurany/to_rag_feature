@@ -109,6 +109,54 @@ class ApprovalWorkflowService:
             "severity": "CRITICAL",
         }
 
+    async def accept_identity_replacement(
+        self, tenant_id: str, job_id: str, record_id: str, reviewer_user_id: str, reason: str, db: AsyncSession
+    ) -> StagingRecord:
+        """Lift an IDENTITY_CONFLICT after a person confirmed the row replaces the stored record.
+
+        The decision and its reason are written to the correction log; the commit then versions the record
+        like any update (the old person stays in the history and the rollback restores it).
+        """
+        tenant_uuid = uuid.UUID(tenant_id)
+        job = await self._get_job(db, tenant_uuid, uuid.UUID(job_id), lock=True)
+        if job.status != EDITABLE_JOB_STATUS:
+            raise JobStateError(f"Job is '{job.status}'; decisions are only allowed while it is in STAGING.")
+        record = (
+            await db.execute(
+                select(StagingRecord)
+                .where(
+                    StagingRecord.id == uuid.UUID(record_id),
+                    StagingRecord.import_job_id == job.id,
+                    StagingRecord.tenant_id == tenant_uuid,
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if record is None:
+            raise RecordNotFoundError("Staging record not found.")
+        errors = list(record.validation_errors or [])
+        conflict = [e for e in errors if e.get("error_type") == "IDENTITY_CONFLICT"]
+        if not conflict:
+            raise RecordNotFoundError("This record has no identity conflict to accept.")
+        db.add(
+            EntityCorrection(
+                tenant_id=tenant_uuid,
+                staging_record_id=record.id,
+                field_name=str(conflict[0].get("field_name") or "identity"),
+                original_extracted_value="IDENTITY_CONFLICT",
+                corrected_value="replacement accepted",
+                reviewer_user_id=uuid.UUID(reviewer_user_id),
+                reason=reason,
+            )
+        )
+        remaining = [e for e in errors if e.get("error_type") != "IDENTITY_CONFLICT"]
+        record.validation_errors = remaining or None
+        if record.validation_status != "EXCLUDED":
+            record.validation_status = status_from_errors(remaining)
+        await db.commit()
+        await db.refresh(record)
+        return record
+
     async def correct_staging_field(
         self,
         tenant_id: str,

@@ -72,6 +72,24 @@ def clean_text(value: object) -> str:
     return " ".join(text.split())
 
 
+def loose_key(value: object) -> str:
+    """The form two IDs share when they differ only by separators, case, Arabic digits or leading zeros.
+
+    CUST-001, cust 001, CUST_1 and ‏CUST001 all give "CUST1". Used only to *propose* a link that the
+    reviewer sees, never to merge or overwrite.
+    """
+    text = clean_text(value).upper()
+    text = re.sub(r"[\s\-_./\\#:]+", "", text)
+    return re.sub(r"(?<!\d)0+(?=\d)", "", text)
+
+
+def build_loose_index(values: set[str]) -> dict[str, list[str]]:
+    index: dict[str, list[str]] = {}
+    for v in values:
+        index.setdefault(loose_key(v), []).append(v)
+    return index
+
+
 def _fold(text: str) -> str:
     text = clean_text(text).casefold()
     text = re.sub("[إأآا]", "ا", text).replace("ى", "ي").replace("ة", "ه").replace("ـ", "")

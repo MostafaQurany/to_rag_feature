@@ -535,6 +535,36 @@ async def exclude_record(
     return await _set_excluded(job_id, record_id, True, req.reason, current_user, db)
 
 
+@router.post("/{job_id}/records/{record_id}/accept-identity", response_model=StagingRecordResponse)
+async def accept_identity_replacement(
+    job_id: str,
+    record_id: str,
+    req: ExcludeRequest,
+    current_user: TokenData = Depends(require_roles("ADMIN")),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """An admin confirms that this row really replaces the stored person under the same ID. Audited."""
+    _parse_uuid(job_id, "job_id")
+    _parse_uuid(record_id, "record_id")
+    try:
+        rec = await approval_service.accept_identity_replacement(
+            current_user.tenant_id, job_id, record_id, current_user.user_id, req.reason, db
+        )
+    except RecordNotFoundError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+    except JobStateError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
+    return StagingRecordResponse(
+        id=str(rec.id),
+        row_index=rec.row_index,
+        raw_payload=rec.raw_payload,
+        normalized_payload=rec.normalized_payload,
+        provenance_pointer=rec.provenance_pointer,
+        validation_status=rec.validation_status,
+        validation_errors=rec.validation_errors,
+    )
+
+
 @router.post("/{job_id}/records/{record_id}/restore", response_model=StagingRecordResponse)
 async def restore_record(
     job_id: str,

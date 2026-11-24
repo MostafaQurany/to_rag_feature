@@ -123,6 +123,192 @@ async def test_finance_pack_customers_and_identity_conflicts() -> None:
         assert fixed.json()["validation_status"] == "VALID"
 
 
+async def _approved(client: AsyncClient, h: dict[str, str], schema: dict[str, Any], title: str, data: bytes) -> None:
+    job, _ = await _import(client, h, schema, title, data)
+    res = await client.post(f"/api/v1/staging/{job}/approve", headers=h)
+    assert res.status_code == 200, res.text
+
+
+def _types(rec: dict[str, Any]) -> set[str]:
+    return {e["error_type"] for e in rec.get("validation_errors") or []}
+
+
+@pytest.mark.asyncio
+async def test_replacement_accepted_and_ids_written_differently_are_linked() -> None:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        tenant = await _register(client)
+        h = {"Authorization": f"Bearer {tenant['access_token']}"}
+        await client.post("/api/v1/schemas/packs/finance", headers=h)
+        sc = {s["name"]: s for s in (await client.get("/api/v1/schemas", headers=h)).json()}
+        heads = ["رقم العميل", "الاسم بالكامل", "الرقم القومي"]
+        await _approved(client, h, sc["FinCustomer"], "c1", _xlsx(heads, [["C-1", "أحمد", "29001011234567"]]))
+
+        job, _ = await _import(client, h, sc["FinCustomer"], "c2", _xlsx(heads, [["C-1", "محمود", "28512121400019"]]))
+        rec = next(iter((await _records(client, h, job)).values()))
+        assert "IDENTITY_CONFLICT" in _types(rec)
+        ok = await client.post(
+            f"/api/v1/staging/{job}/records/{rec['id']}/accept-identity",
+            json={"reason": "C-1 was reassigned by the branch"},
+            headers=h,
+        )
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["validation_status"] == "VALID"
+        assert (await client.post(f"/api/v1/staging/{job}/approve", headers=h)).status_code == 200
+
+        contracts = _xlsx(
+            ["رقم العقد", "رقم العميل", "أصل التمويل"],
+            [["CN-1", "c 001", 1000], ["CN-2", "C-2", 1000]],  # c 001 = C-1 written differently; C-2 does not exist
+        )
+        job, _ = await _import(client, h, sc["FinContract"], "k", contracts)
+        recs = await _records(client, h, job)
+        assert recs[2]["validation_status"] == "WARNING"
+        assert recs[2]["normalized_payload"]["customer_id"] == "C-1"
+        assert recs[2]["raw_payload"]["رقم العميل"] == "c 001"  # the file's own value is kept
+        assert _types(recs[2]) == {"REFERENCE_NORMALISED"}
+        assert recs[3]["validation_status"] == "CRITICAL_ERROR" and _types(recs[3]) == {"UNKNOWN_REFERENCE"}
+
+
+@pytest.mark.asyncio
+async def test_customer_record_and_aging() -> None:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        tenant = await _register(client)
+        h = {"Authorization": f"Bearer {tenant['access_token']}"}
+        await client.post("/api/v1/schemas/packs/finance", headers=h)
+        sc = {s["name"]: s for s in (await client.get("/api/v1/schemas", headers=h)).json()}
+        await _approved(
+            client, h, sc["FinCustomer"], "c",
+            _xlsx(
+                ["رقم العميل", "الاسم بالكامل", "الرقم القومي", "الموبايل"],
+                [["C-1", "أحمد", "29001011234567", "01001234567"], ["C-2", "منى", "29505052100022", None]],
+            ),
+        )
+        await _approved(
+            client, h, sc["FinContract"], "k",
+            _xlsx(["رقم العقد", "رقم العميل", "أصل التمويل"], [["CN-1", "C-1", 3000], ["CN-9", "C-2", 5000]]),
+        )
+        await _approved(
+            client, h, sc["FinInstallment"], "s",
+            _xlsx(
+                ["كود القسط", "رقم العقد", "رقم القسط", "تاريخ الاستحقاق", "قيمة القسط"],
+                [
+                    ["CN-1/1", "CN-1", 1, "2026-01-01", 1000],
+                    ["CN-1/2", "CN-1", 2, "2026-02-01", 1000],
+                    ["CN-1/3", "CN-1", 3, "2026-03-01", 1000],
+                ],
+            ),
+        )
+        await _approved(
+            client, h, sc["FinPayment"], "p",
+            _xlsx(
+                ["رقم الإيصال", "رقم العقد", "تاريخ السداد", "المبلغ"],
+                [["R-1", "CN-1", "2026-01-05", 1000], ["R-2", "CN-1", "2026-02-10", 500]],
+            ),
+        )
+        await _approved(
+            client, h, sc["FinGuarantor"], "g",
+            _xlsx(
+                ["رقم الضامن", "رقم العقد", "الاسم بالكامل", "الرقم القومي"],
+                [["G-1", "CN-1", "سعيد", "28512121400019"], ["G-2", "CN-9", "سعيد", "28512121400019"]],
+            ),
+        )
+        await _approved(
+            client, h, sc["FinCheque"], "q",
+            _xlsx(
+                ["رقم الشيك", "البنك", "قيمة الشيك", "تاريخ الاستحقاق", "رقم العقد", "حالة الشيك"],
+                [["700", "NBE", 1000, "2026-02-01", "CN-1", "مرتد"]],
+            ),
+        )
+
+        res = await client.get("/api/v1/finance/customers/C-1?as_of=2026-03-20", headers=h)
+        assert res.status_code == 200, res.text
+        rec = res.json()
+        (cn1,) = rec["contracts"]
+        assert cn1["contract_number"] == "CN-1"
+        assert (cn1["due_to_date"], cn1["paid"], cn1["overdue"], cn1["outstanding"]) == (
+            "3000.00", "1500.00", "1500.00", "1500.00"
+        )
+        assert cn1["days_past_due"] == 47  # installment 2 (1 Feb) is the oldest not fully paid
+        assert rec["customer"]["national_id"] == "29001011234567"  # admin sees it in full
+        assert rec["cheques"]["bounced_now"] == 1 and rec["cheques"]["bounced_amount_now"] == "1000.00"
+        (g,) = rec["guarantors"]
+        assert g["also_guarantees"] == ["CN-9"]  # the same guarantor backs another customer's contract
+
+        early = (await client.get("/api/v1/finance/customers/C-1?as_of=2026-01-10", headers=h)).json()
+        assert early["contracts"][0]["overdue"] == "0.00" and early["contracts"][0]["days_past_due"] == 0
+
+        agg = (await client.get("/api/v1/finance/aging?as_of=2026-03-20", headers=h)).json()
+        by = {b["bucket"]: b for b in agg["buckets"]}
+        assert by["31-60"]["contracts"] == 1 and by["31-60"]["overdue"] == "1500.00"
+        assert agg["contracts_without_schedule"] == 1  # CN-9: no schedule, so no invented figures
+        assert agg["par30_percent"] == "100.00"
+        missing = await client.get("/api/v1/finance/customers/NOPE", headers=h)
+        assert missing.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_money_checks_flag_payments_and_cheques() -> None:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        tenant = await _register(client)
+        h = {"Authorization": f"Bearer {tenant['access_token']}"}
+        await client.post("/api/v1/schemas/packs/finance", headers=h)
+        sc = {s["name"]: s for s in (await client.get("/api/v1/schemas", headers=h)).json()}
+        await _approved(client, h, sc["FinCustomer"], "c", _xlsx(["رقم العميل", "الاسم بالكامل"], [["C-1", "أحمد"]]))
+        await _approved(
+            client, h, sc["FinContract"], "k",
+            _xlsx(
+                ["رقم العقد", "رقم العميل", "أصل التمويل", "تاريخ البداية", "تاريخ النهاية"],
+                [["CN-1", "C-1", 2000, "2026-01-01", "2026-03-31"]],
+            ),
+        )
+        await _approved(
+            client, h, sc["FinInstallment"], "s",
+            _xlsx(
+                ["كود القسط", "رقم العقد", "رقم القسط", "تاريخ الاستحقاق", "قيمة القسط"],
+                [["CN-1/1", "CN-1", 1, "2026-02-01", 1000], ["CN-1/2", "CN-1", 2, "2026-03-01", 1000]],
+            ),
+        )
+
+        payments = _xlsx(
+            ["رقم الإيصال", "رقم العقد", "تاريخ السداد", "المبلغ"],
+            [
+                ["R-1", "CN-1", "2025-12-20", 900],  # before the contract started
+                ["R-2", "CN-1", "2026-02-01", 1000],
+                ["R-3", "CN-1", "2026-03-01", 500],  # 2,400 paid against a 2,000 schedule
+            ],
+        )
+        job, _ = await _import(client, h, sc["FinPayment"], "p", payments)
+        recs = await _records(client, h, job)
+        assert "PAYMENT_BEFORE_START" in _types(recs[2])
+        assert all("OVERPAID_CONTRACT" in _types(r) for r in recs.values())
+        over = next(e for e in recs[3]["validation_errors"] if e["error_type"] == "OVERPAID_CONTRACT")
+        assert "2400" in over["message"] and "2000" in over["message"]
+        assert all(r["validation_status"] == "WARNING" for r in recs.values())  # for review, not blocking
+
+        cheques = _xlsx(
+            ["رقم الشيك", "البنك", "قيمة الشيك", "تاريخ الاستحقاق", "رقم العقد", "رقم القسط", "حالة الشيك"],
+            [
+                ["500", "NBE", 1000, "2026-02-01", "CN-1", 1, "محصل"],
+                ["501", "NBE", 900, "2026-03-01", "CN-1", 2, "تحت التحصيل"],  # installment 2 is 1,000
+                ["502", "NBE", 1000, "2026-05-01", "CN-1", None, "مستلم"],  # after the contract ends
+            ],
+        )
+        job, _ = await _import(client, h, sc["FinCheque"], "q1", cheques)
+        recs = await _records(client, h, job)
+        assert recs[2]["validation_status"] == "VALID"
+        assert "CHEQUE_AMOUNT_MISMATCH" in _types(recs[3])
+        assert "CHEQUE_AFTER_CONTRACT_END" in _types(recs[4])
+        assert (await client.post(f"/api/v1/staging/{job}/approve", headers=h)).status_code == 200
+
+        # the cleared cheque 500 shows up again as "in collection" in a later file
+        again = _xlsx(
+            ["رقم الشيك", "البنك", "قيمة الشيك", "تاريخ الاستحقاق", "رقم العقد", "حالة الشيك"],
+            [["500", "NBE", 1000, "2026-02-01", "CN-1", "تحت التحصيل"]],
+        )
+        job, _ = await _import(client, h, sc["FinCheque"], "q2", again)
+        recs = await _records(client, h, job)
+        assert "STATUS_BACKWARDS" in _types(recs[2])
+
+
 @pytest.mark.asyncio
 async def test_cheque_statuses_are_normalised_or_flagged() -> None:
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:

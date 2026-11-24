@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.database import tenant_context
 from src.finance.checks import CHECKS_BY_SCHEMA, run_finance_checks
+from src.finance.normalize import build_loose_index, loose_key
 from src.parsers.excel_streamer import ExcelStreamParser
 from src.schemas.registry import SchemaFieldDTO, schema_registry
 from src.storage.file_store import file_store
@@ -129,6 +130,7 @@ async def _process(tenant_id: str, job_uuid: uuid.UUID) -> None:
         await db.commit()
 
         ref_values = await _load_reference_values(db, tenant_uuid, fields)
+        loose_index: dict[tuple[str, str], dict[str, list[str]]] = {}  # built on the first unmatched value
 
         parser = ExcelStreamParser(batch_size=BATCH_SIZE)
         local_file = await file_store.materialize(file_row.storage_path)
@@ -173,8 +175,31 @@ async def _process(tenant_id: str, job_uuid: uuid.UUID) -> None:
                     for sf in fields:
                         if sf.references_schema and sf.references_field:
                             value = normalized.get(sf.field_name)
-                            known = ref_values.get((sf.references_schema, sf.references_field), set())
+                            ref = (sf.references_schema, sf.references_field)
+                            known = ref_values.get(ref, set())
                             if value is not None and str(value) not in known:
+                                # CUST001 against a stored CUST-001: linked to the one stored ID it can only
+                                # mean, and said so; two candidates (or none) stay an error
+                                if ref not in loose_index:
+                                    loose_index[ref] = build_loose_index(known)
+                                candidates = loose_index[ref].get(loose_key(value), [])
+                                if len(candidates) == 1:
+                                    normalized[sf.field_name] = candidates[0]
+                                    errors.append(
+                                        ValidationErrorDetail(
+                                            row_index=row_idx,
+                                            field_name=sf.field_name,
+                                            rejected_value=value,
+                                            error_type="REFERENCE_NORMALISED",
+                                            message=(
+                                                f"'{value}' was linked to {sf.references_schema} "
+                                                f"'{candidates[0]}' (same ID written differently). "
+                                                "Correct it if that is not the same record."
+                                            ),
+                                            severity="WARNING",
+                                        )
+                                    )
+                                    continue
                                 errors.append(
                                     ValidationErrorDetail(
                                         row_index=row_idx,
