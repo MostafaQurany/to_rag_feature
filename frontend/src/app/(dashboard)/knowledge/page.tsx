@@ -1,6 +1,6 @@
 'use client';
 
-import RichAnswer from '@/components/RichAnswer';
+import RichAnswer, { isolateLtr } from '@/components/RichAnswer';
 import React, { useEffect, useState } from 'react';
 import {
   ApiError,
@@ -339,7 +339,7 @@ export default function KnowledgePage() {
                 }`}
               >
                 {res.method === 'structured_sql' && <b className="mr-1">SQL</b>}
-                {res.note}
+                {isolateLtr(res.note)}
               </div>
             )}
 

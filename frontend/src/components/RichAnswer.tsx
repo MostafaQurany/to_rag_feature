@@ -1,5 +1,31 @@
 import React from 'react';
 
+/**
+ * Runs of Latin letters, digits and their joiners ("A05_large_rows - Transactions", "12000", "CUST-001")
+ * are wrapped in their own left-to-right isolate. Without it the browser reorders them against the
+ * surrounding Arabic punctuation and the sentence reads scrambled.
+ */
+const LTR_RUN = /[A-Za-z0-9_]+(?:[ \-./:@]+[A-Za-z0-9_]+)*/g;
+
+export function isolateLtr(text: string, keyBase = 0): React.ReactNode[] {
+  const out: React.ReactNode[] = [];
+  let last = 0;
+  let m: RegExpExecArray | null;
+  const re = new RegExp(LTR_RUN.source, 'g');
+  let key = keyBase;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) out.push(text.slice(last, m.index));
+    out.push(
+      <bdi key={`l${key++}`} dir="ltr">
+        {m[0]}
+      </bdi>,
+    );
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+
 /** Inline: **bold** and [Source N ...] citation tags (shown as a small numbered chip). */
 function inline(text: string): React.ReactNode[] {
   const out: React.ReactNode[] = [];
@@ -8,9 +34,9 @@ function inline(text: string): React.ReactNode[] {
   let m: RegExpExecArray | null;
   let key = 0;
   while ((m = re.exec(text)) !== null) {
-    if (m.index > last) out.push(text.slice(last, m.index));
+    if (m.index > last) out.push(...isolateLtr(text.slice(last, m.index), key * 100));
     if (m[1] !== undefined) {
-      out.push(<strong key={key++}>{m[1]}</strong>);
+      out.push(<strong key={key++}>{isolateLtr(m[1], key * 100)}</strong>);
     } else {
       out.push(
         <sup
@@ -24,7 +50,7 @@ function inline(text: string): React.ReactNode[] {
     }
     last = m.index + m[0].length;
   }
-  if (last < text.length) out.push(text.slice(last));
+  if (last < text.length) out.push(...isolateLtr(text.slice(last), (key + 1) * 100));
   return out;
 }
 
