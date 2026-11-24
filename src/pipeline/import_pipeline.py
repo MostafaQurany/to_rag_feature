@@ -21,6 +21,7 @@ from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.database import tenant_context
+from src.finance.checks import CHECKS_BY_SCHEMA, run_finance_checks
 from src.parsers.excel_streamer import ExcelStreamParser
 from src.schemas.registry import SchemaFieldDTO, schema_registry
 from src.storage.file_store import file_store
@@ -273,6 +274,15 @@ async def _process(tenant_id: str, job_uuid: uuid.UUID) -> None:
         if key_fields:
             await _flag_duplicates(db, tenant_uuid, job_uuid, key_fields[0], fields, key_fields)
             await db.commit()
+            identity = [f.field_name for f in fields if f.semantic_type == "eg_national_id" and not f.is_key]
+            if identity:
+                await _flag_identity_conflicts(db, tenant_uuid, job_uuid, schema_id, identity[0])
+                await db.commit()
+        # finance pack: money checks against approved contracts, schedules and cheques
+        schema_name = (await db.execute(select(SchemaDefinition.name).where(SchemaDefinition.id == schema_id))).scalar_one()
+        if schema_name in CHECKS_BY_SCHEMA:
+            await run_finance_checks(db, tenant_uuid, job_uuid, schema_name)
+            await db.commit()
 
         by_status = {
             st: int(n)
@@ -352,6 +362,88 @@ async def _insert_staged(db: AsyncSession, staged: list[dict[str, Any]]) -> None
             row["validation_errors"] = r["validation_errors"]  # absent key = SQL NULL for a clean row
         payload.append(row)
     await db.execute(text(_STAGING_INSERT), {"batch": json.dumps(payload, ensure_ascii=False, default=str)})
+
+
+_APPEND_ERROR = (
+    "(CASE WHEN jsonb_typeof(s.validation_errors) = 'array' THEN s.validation_errors ELSE '[]'::jsonb END)"
+)
+
+
+async def _flag_identity_conflicts(
+    db: AsyncSession, tenant_uuid: uuid.UUID, job_uuid: uuid.UUID, schema_id: uuid.UUID, id_field: str
+) -> None:
+    """Keys that collide with a different person, and people who appear under two keys.
+
+    - A row whose key is already used by a stored record with a *different* national ID is not an update
+      of that person: committing it would overwrite one customer with another (an ID reused, a typo, another
+      branch's numbering). It is blocked (IDENTITY_CONFLICT) until a reviewer gives it a new ID or excludes it.
+    - A row whose national ID already belongs to a record (stored or earlier in this file) under another key
+      is probably the same customer twice: a warning, never merged automatically.
+    Only the last 4 digits of a national ID appear in the messages.
+    """
+    p = {"t": tenant_uuid, "j": job_uuid, "sid": schema_id, "f": id_field}
+    nid = "s.normalized_payload ->> CAST(:f AS text)"
+    await db.execute(
+        text(
+            f"""
+            UPDATE staging_records s SET
+                validation_status = 'CRITICAL_ERROR',
+                validation_errors = {_APPEND_ERROR} || jsonb_build_array(jsonb_build_object(
+                    'row_index', s.row_index, 'field_name', CAST(:f AS text),
+                    'rejected_value', '…' || right({nid}, 4),
+                    'error_type', 'IDENTITY_CONFLICT',
+                    'message', 'This ID already belongs to a different person (national ID ending '
+                        || right(e.attributes ->> CAST(:f AS text), 4) || ', version ' || e.version
+                        || '); this row has one ending ' || right({nid}, 4)
+                        || '. Give the row a new ID, or exclude it to keep the stored record.',
+                    'severity', 'CRITICAL'))
+            FROM entities e
+            WHERE s.tenant_id = :t AND s.import_job_id = :j AND s.business_key_hash IS NOT NULL
+              AND e.tenant_id = :t AND e.schema_id = :sid AND e.is_current AND e.external_key = s.business_key_hash
+              AND {nid} IS NOT NULL AND e.attributes ->> CAST(:f AS text) IS NOT NULL
+              AND {nid} <> e.attributes ->> CAST(:f AS text)
+            """
+        ),
+        p,
+    )
+    await db.execute(
+        text(
+            f"""
+            WITH stored AS (
+                SELECT DISTINCT ON (s.id) s.id, e.attributes AS other_attrs, e.version
+                FROM staging_records s
+                JOIN entities e ON e.tenant_id = :t AND e.schema_id = :sid AND e.is_current
+                     AND e.attributes ->> CAST(:f AS text) = {nid}
+                     AND e.external_key IS DISTINCT FROM s.business_key_hash
+                WHERE s.tenant_id = :t AND s.import_job_id = :j AND {nid} IS NOT NULL
+            ), in_file AS (
+                SELECT id, first_value(row_index) OVER w AS first_row,
+                       first_value(business_key_hash) OVER w AS first_key, business_key_hash
+                FROM staging_records s
+                WHERE s.tenant_id = :t AND s.import_job_id = :j AND {nid} IS NOT NULL
+                WINDOW w AS (PARTITION BY {nid} ORDER BY row_index)
+            ), hits AS (
+                SELECT id, 'a stored customer under another ID' AS what FROM stored
+                UNION
+                SELECT id, 'row ' || first_row || ' under another ID' FROM in_file
+                WHERE business_key_hash IS DISTINCT FROM first_key
+            )
+            UPDATE staging_records s SET
+                validation_status = CASE WHEN s.validation_status = 'CRITICAL_ERROR'
+                                         THEN s.validation_status ELSE 'WARNING' END,
+                validation_errors = {_APPEND_ERROR} || jsonb_build_array(jsonb_build_object(
+                    'row_index', s.row_index, 'field_name', CAST(:f AS text),
+                    'rejected_value', '…' || right({nid}, 4),
+                    'error_type', 'POSSIBLE_SAME_PERSON',
+                    'message', 'Same national ID as ' || h.what || '; probably the same customer twice. '
+                        || 'Check before approving (records are never merged automatically).',
+                    'severity', 'WARNING'))
+            FROM (SELECT DISTINCT ON (id) id, what FROM hits) h
+            WHERE s.id = h.id
+            """
+        ),
+        p,
+    )
 
 
 async def _flag_duplicates(

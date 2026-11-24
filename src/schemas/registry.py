@@ -24,6 +24,7 @@ class SchemaFieldDTO(BaseModel):
     references_schema: str | None = None  # value must exist in this schema's entities...
     references_field: str | None = None  # ...under this attribute
     validation_regex: str | None = None
+    semantic_type: str | None = None  # eg_national_id, eg_mobile, cheque_status ... (src/finance/normalize.py)
 
 
 class SchemaDefinitionDTO(BaseModel):
@@ -76,12 +77,17 @@ DEFAULT_SCHEMA_TEMPLATES: list[SchemaDefinitionDTO] = [
 
 
 class SchemaRegistry:
-    async def seed_default_templates(self, tenant_id: str, db: AsyncSession) -> list[SchemaDefinition]:
-        """Seed pre-packaged templates for a new tenant."""
+    async def seed_default_templates(
+        self, tenant_id: str, db: AsyncSession, templates: list[SchemaDefinitionDTO] | None = None
+    ) -> list[SchemaDefinition]:
+        """Seed pre-packaged templates (the defaults, or a pack such as finance) for a tenant.
+
+        A schema the tenant already has under the same name is left untouched.
+        """
         tenant_uuid = uuid.UUID(tenant_id)
         created_schemas = []
 
-        for tpl in DEFAULT_SCHEMA_TEMPLATES:
+        for tpl in templates if templates is not None else DEFAULT_SCHEMA_TEMPLATES:
             # Check if schema exists for this tenant
             res = await db.execute(
                 select(SchemaDefinition).where(
@@ -115,6 +121,9 @@ class SchemaRegistry:
                     references_schema=f.references_schema,
                     references_field=f.references_field,
                     validation_regex=f.validation_regex,
+                    max_value=f.max_value,
+                    allowed_values=f.allowed_values,
+                    semantic_type=f.semantic_type,
                 )
                 db.add(s_field)
 
@@ -156,6 +165,7 @@ class SchemaRegistry:
                 references_schema=f.references_schema,
                 references_field=f.references_field,
                 validation_regex=f.validation_regex,
+                semantic_type=f.semantic_type,
             )
             for f in res.scalars().all()
         ]

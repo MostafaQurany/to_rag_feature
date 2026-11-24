@@ -71,6 +71,7 @@ async def init_database() -> None:
             "ALTER TABLE schema_fields ADD COLUMN IF NOT EXISTS max_value NUMERIC(38,10);",
             "ALTER TABLE schema_fields ADD COLUMN IF NOT EXISTS allowed_values JSONB;",
             "ALTER TABLE schema_fields ADD COLUMN IF NOT EXISTS rule_sources JSONB;",
+            "ALTER TABLE schema_fields ADD COLUMN IF NOT EXISTS semantic_type VARCHAR(40);",
             "ALTER TABLE staging_records ADD COLUMN IF NOT EXISTS business_key_hash VARCHAR(64);",
             "ALTER TABLE staging_records ADD COLUMN IF NOT EXISTS fingerprint_hash VARCHAR(32);",
             "ALTER TABLE entities ADD COLUMN IF NOT EXISTS import_job_id UUID;",

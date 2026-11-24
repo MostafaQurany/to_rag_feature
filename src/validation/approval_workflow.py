@@ -72,6 +72,43 @@ class ApprovalWorkflowService:
             raise RecordNotFoundError("Import job not found.")
         return job
 
+    @staticmethod
+    async def _identity_conflict(
+        db: AsyncSession, tenant_uuid: uuid.UUID, record: StagingRecord, fields: list[Any]
+    ) -> dict[str, Any] | None:
+        """Same rule as the import's identity pass, for one record whose key was just corrected."""
+        id_field = next((f.field_name for f in fields if f.semantic_type == "eg_national_id" and not f.is_key), None)
+        mine = (record.normalized_payload or {}).get(id_field) if id_field else None
+        if not id_field or not mine or not record.business_key_hash:
+            return None
+        stored = (
+            await db.execute(
+                select(Entity.attributes, Entity.version).where(
+                    Entity.tenant_id == tenant_uuid,
+                    Entity.schema_id == record.schema_id,
+                    Entity.is_current.is_(True),
+                    Entity.external_key == record.business_key_hash,
+                )
+            )
+        ).first()
+        if stored is None:
+            return None
+        theirs = (stored[0] or {}).get(id_field)
+        if not theirs or str(theirs) == str(mine):
+            return None
+        return {
+            "row_index": record.row_index,
+            "field_name": id_field,
+            "rejected_value": "…" + str(mine)[-4:],
+            "error_type": "IDENTITY_CONFLICT",
+            "message": (
+                f"This ID already belongs to a different person (national ID ending {str(theirs)[-4:]}, "
+                f"version {stored[1]}); this row has one ending {str(mine)[-4:]}. "
+                "Give the row a new ID, or exclude it to keep the stored record."
+            ),
+            "severity": "CRITICAL",
+        }
+
     async def correct_staging_field(
         self,
         tenant_id: str,
@@ -150,6 +187,12 @@ class ApprovalWorkflowService:
             e for e in (record.validation_errors or []) if e.get("field_name") != field_name
         ]
         remaining.extend(e.model_dump(mode="json") for e in field_errors)
+        if field_def.is_key:
+            # a new ID settles an identity conflict, unless the new ID collides with another person too
+            remaining = [e for e in remaining if e.get("error_type") != "IDENTITY_CONFLICT"]
+            conflict = await self._identity_conflict(db, tenant_uuid, record, fields)
+            if conflict:
+                remaining.append(conflict)
         record.validation_errors = remaining or None
         record.validation_status = status_from_errors(remaining)
 

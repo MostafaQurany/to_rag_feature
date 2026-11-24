@@ -15,6 +15,8 @@ from src.api.v1.utils import parse_uuid
 from src.core.database import get_db_session
 from src.core.llm_provider import get_llm_provider
 from src.core.security import TokenData, get_current_user, require_roles
+from src.finance.normalize import SEMANTIC_TYPES
+from src.finance.pack import FINANCE_SCHEMAS
 from src.knowledge.hybrid_retriever import retriever
 from src.schemas.inference import infer_type_report, slug_field_name
 from src.schemas.mapping_engine import (
@@ -76,6 +78,7 @@ class SchemaFieldSummary(BaseModel):
     rule_sources: dict[str, Any] | None = None
     references_schema: str | None = None
     references_field: str | None = None
+    semantic_type: str | None = None
 
     @field_serializer("min_value", "max_value")
     def _plain_decimal(self, value: Decimal | None) -> str | None:
@@ -121,7 +124,7 @@ async def list_schemas(
                     min_value=f.min_value,
                     max_value=f.max_value,
                     allowed_values=f.allowed_values,
-                    rule_sources=f.rule_sources,
+                    rule_sources=f.rule_sources, semantic_type=f.semantic_type,
                     references_schema=f.references_schema,
                     references_field=f.references_field,
                 )
@@ -130,6 +133,28 @@ async def list_schemas(
         )
         for s in schemas
     ]
+
+
+class PackInstallResponse(BaseModel):
+    created: list[str]
+    already_present: list[str]
+
+
+@router.post("/packs/finance", response_model=PackInstallResponse)
+async def install_finance_pack(
+    current_user: TokenData = Depends(require_roles("ADMIN")),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Add the finance company schemas (customer, contract, guarantor, schedule, payment, cheque).
+
+    Schemas the company already has under the same names are kept as they are.
+    """
+    created = await schema_registry.seed_default_templates(current_user.tenant_id, db, FINANCE_SCHEMAS)
+    names = {s.name for s in created}
+    return PackInstallResponse(
+        created=[s.name for s in FINANCE_SCHEMAS if s.name in names],
+        already_present=[s.name for s in FINANCE_SCHEMAS if s.name not in names],
+    )
 
 
 @router.post("/suggest-mapping", response_model=MappingSuggestionPayload)
@@ -307,6 +332,7 @@ class SchemaFieldInput(BaseModel):
     allowed_values: list[str] | None = Field(default=None, max_length=200)
     references_schema: str | None = Field(default=None, max_length=100)
     references_field: str | None = Field(default=None, max_length=100)
+    semantic_type: str | None = Field(default=None, max_length=40)
 
 
 class CreateSchemaRequest(BaseModel):
@@ -347,6 +373,10 @@ async def create_schema(
         if f.is_key and not f.is_required:
             raise HTTPException(
                 status_code=422, detail=f"Key field '{f.field_name}' must also be required."
+            )
+        if f.semantic_type is not None and f.semantic_type not in SEMANTIC_TYPES:
+            raise HTTPException(
+                status_code=422, detail=f"'{f.field_name}': semantic_type must be one of {list(SEMANTIC_TYPES)}."
             )
 
     tenant_uuid = uuid.UUID(current_user.tenant_id)
@@ -394,7 +424,7 @@ async def create_schema(
                 min_value=f.min_value,
                 max_value=f.max_value,
                 allowed_values=f.allowed_values,
-                rule_sources=f.rule_sources,
+                rule_sources=f.rule_sources, semantic_type=f.semantic_type,
                 references_schema=f.references_schema,
                 references_field=f.references_field,
             )
@@ -546,7 +576,7 @@ async def schema_from_file(
                         min_value=f.min_value,
                         max_value=f.max_value,
                         allowed_values=f.allowed_values,
-                        rule_sources=f.rule_sources,
+                        rule_sources=f.rule_sources, semantic_type=f.semantic_type,
                         references_schema=f.references_schema,
                         references_field=f.references_field,
                     )

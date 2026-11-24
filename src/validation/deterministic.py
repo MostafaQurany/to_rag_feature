@@ -12,6 +12,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from src.finance.normalize import check as finance_check
 from src.schemas.registry import SchemaFieldDTO
 
 _ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
@@ -137,6 +138,20 @@ class DeterministicValidator:
                     )
                 )
             return None, errors
+
+        if sf.semantic_type:
+            checked = finance_check(sf.semantic_type, val)
+            if checked is not None:
+                if checked.problem is None:
+                    val = checked.value  # the stored form (01XXXXXXXXX, canonical status ...)
+                elif checked.severity == "CRITICAL":
+                    return None, [self._error(row_idx, sf, val, checked.error_type, checked.problem)]
+                else:
+                    stored, more = self._validate_string(row_idx, sf, checked.value) if sf.data_type == "STRING" else (checked.value, [])
+                    return stored, [
+                        self._error(row_idx, sf, val, checked.error_type, checked.problem, severity="WARNING"),
+                        *more,
+                    ]
 
         if sf.data_type == "NUMERIC":
             return self._validate_numeric(row_idx, sf, val)
