@@ -295,3 +295,25 @@ class WebhookDelivery(Base):
         UniqueConstraint("subscription_id", "event_id", name="uq_delivery_event"),
         Index("idx_webhook_delivery_tenant", "tenant_id"),
     )
+
+
+class MappingMemory(Base):
+    """A column mapping a person confirmed, kept per set of headers so the same file maps itself next time."""
+
+    __tablename__ = "mapping_memory"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    schema_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("schema_definitions.id", ondelete="CASCADE"), nullable=False
+    )
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)  # hash of the normalised header set
+    headers: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    mapping: Mapped[dict[str, str]] = mapped_column(JSONB, nullable=False)  # source header -> field
+    uses: Mapped[int] = mapped_column(Integer, default=1)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "schema_id", "fingerprint", name="uq_mapping_memory"),
+        Index("idx_mapping_memory_tenant", "tenant_id"),
+    )

@@ -32,6 +32,7 @@ TENANT_ID_TABLES = [
     "document_chunks",
     "webhook_subscriptions",
     "webhook_deliveries",
+    "mapping_memory",
 ]
 
 # Tables where FORCE RLS applies even to the table owner. `tenants` and `users` are

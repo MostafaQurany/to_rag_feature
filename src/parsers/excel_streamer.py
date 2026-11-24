@@ -3,6 +3,7 @@
 import datetime
 import math
 import os
+import random
 import re
 import zipfile
 from collections.abc import Generator, Iterator
@@ -28,6 +29,8 @@ def _is_empty_row(row: tuple[Any, ...]) -> bool:
 
 
 EXACT_COUNT_LIMIT_BYTES = 20 * 1024 * 1024  # above this, analysis estimates the row count
+LARGE_FILE_SCAN_ROWS = 5_000  # rows a large file's analysis reads (for its type sample) before estimating
+SAMPLE_ROWS = 300  # rows kept per table to infer column types
 
 
 class ExcelStreamParser(BaseDocumentParser):
@@ -48,6 +51,8 @@ class ExcelStreamParser(BaseDocumentParser):
             return Decimal(str(val))
         if isinstance(val, Decimal):
             return val
+        if isinstance(val, datetime.datetime) and val.time() == datetime.time(0, 0):
+            return val.date().isoformat()  # an Excel date cell is a datetime at midnight: keep it a date
         if isinstance(val, datetime.datetime | datetime.date):
             return val.isoformat()
         text = str(val).strip()
@@ -280,15 +285,31 @@ class ExcelStreamParser(BaseDocumentParser):
                     preview_rows: list[dict[str, Any]] = []
                     total_rows = 0
                     skipped: list[dict[str, Any]] = []
+                    # rows sampled evenly over everything read (reservoir), so a type is judged on the
+                    # whole table and not on its first rows; fixed seed keeps the analysis repeatable
+                    sample: list[tuple[Any, ...]] = []
+                    rng = random.Random(0)
                     for row_idx, hdrs, row, is_header in self._iter_sheet(sheet, region, skipped):
                         if is_header:
                             continue
                         total_rows += 1
+                        if len(sample) < SAMPLE_ROWS:
+                            sample.append(row)
+                        else:
+                            j = rng.randrange(total_rows)
+                            if j < SAMPLE_ROWS:
+                                sample[j] = row
                         if total_rows <= 100:  # Save top 100 preview rows in AST
                             preview_rows.append(self._row_to_dict(row_idx, sheet.title, hdrs, row))
-                        elif estimate and region.end_row is None:
+                        elif estimate and region.end_row is None and total_rows >= LARGE_FILE_SCAN_ROWS:
                             total_rows = max(total_rows, region.estimated_rows)
                             break
+                    column_samples: dict[str, list[str]] = {h: [] for h in headers}
+                    for row in sample:
+                        for i, h in enumerate(headers):
+                            v = self._normalize_cell_value(row[i]) if i < len(row) else None
+                            if v is not None:
+                                column_samples[h].append(str(v))
                     info = region.to_dict()
                     info["skipped"] = skipped[:200]
                     tables.append(
@@ -299,6 +320,7 @@ class ExcelStreamParser(BaseDocumentParser):
                             total_rows=total_rows,
                             total_cols=len(headers),
                             region=info,
+                            column_samples=column_samples,
                         )
                     )
         finally:

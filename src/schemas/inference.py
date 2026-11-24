@@ -8,9 +8,6 @@ guesses a business meaning; it only picks the narrowest storage type the sample 
 import re
 import unicodedata
 
-_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?$")
-_INT = re.compile(r"^[+-]?\d{1,15}$")
-_DEC = re.compile(r"^[+-]?\d{1,14}\.\d{1,4}$")
 _BOOL = {"true", "false", "yes", "no", "نعم", "لا"}
 
 
@@ -32,18 +29,54 @@ def slug_field_name(header: str, taken: set[str], position: int) -> str:
     return name
 
 
+TYPE_SHARE_MIN = 0.95  # a type is proposed when the validator accepts this share of the sampled values
+
+
+def infer_type_report(values: list[str]) -> tuple[str, int | None, int | None, str | None]:
+    """(data_type, precision, scale, note) decided by the same validator that will check the rows.
+
+    The sample should be spread over the file (start, middle, end), not its first rows. A type is chosen
+    when the validator accepts at least 95% of the non-empty sampled values, so a column that is numbers
+    except for a few typos stays numeric and only those rows are flagged; the note says how many. A column
+    with leading-zero codes ("007") stays text so the zeros are never lost.
+    """
+    from src.schemas.registry import SchemaFieldDTO  # local: registry imports the storage layer
+    from src.validation.deterministic import deterministic_validator
+
+    vals = [str(v).strip() for v in values if v is not None and str(v).strip() != ""]
+    if not vals:
+        return "STRING", None, None, None
+    leading_zero = sum(1 for v in vals if len(v.lstrip("+-")) > 1 and v.lstrip("+-")[0] == "0" and v.isdigit())
+    if leading_zero:
+        return "STRING", None, None, f"{leading_zero} value(s) start with 0 (codes): kept as text"
+
+    def accepted(data_type: str, precision: int | None = None, scale: int | None = None) -> int:
+        field = SchemaFieldDTO(field_name="x", data_type=data_type, precision=precision, scale=scale)
+        ok = 0
+        for v in vals:
+            _, errors = deterministic_validator.validate_field(0, field, v)
+            ok += not any(e.severity == "CRITICAL" for e in errors)
+        return ok
+
+    n = len(vals)
+    bool_words = {v.lower() for v in vals} - {"0", "1"}
+    candidates: list[tuple[str, int | None, int | None]] = []
+    if bool_words and all(v.lower() in _BOOL for v in vals):
+        candidates.append(("BOOLEAN", None, None))
+    candidates += [("DATE", None, None), ("INTEGER", None, None), ("NUMERIC", 18, 4)]
+    counts = [(c, accepted(*c)) for c in candidates]
+    top = max(ok for _, ok in counts)
+    # the narrowest type that accepts as many values as any other (1, 2, 300.5 -> numeric, not integer)
+    (data_type, precision, scale), ok = next((c, ok) for c, ok in counts if ok == top)
+    if ok / n >= TYPE_SHARE_MIN:
+        note = None if ok == n else f"{n - ok} of {n} sampled values are not valid {data_type.lower()}: those rows will be flagged"
+        return data_type, precision, scale, note
+    if ok / n >= 0.6:
+        return "STRING", None, None, f"mixed values ({ok} of {n} look like {data_type.lower()}): kept as text"
+    return "STRING", None, None, None
+
+
 def infer_type(values: list[str]) -> tuple[str, int | None, int | None]:
     """(data_type, precision, scale) proven by the sample; STRING when nothing narrower is certain."""
-    vals = [v.strip() for v in values if v is not None and str(v).strip() != ""]
-    if not vals:
-        return "STRING", None, None
-    if all(v.lower() in _BOOL for v in vals):
-        return "BOOLEAN", None, None
-    if all(_ISO_DATE.match(v) for v in vals):
-        return "DATE", None, None
-    leading_zero = any(len(v.lstrip("+-")) > 1 and v.lstrip("+-").startswith("0") and v.isdigit() for v in vals)
-    if not leading_zero and all(_INT.match(v) for v in vals):
-        return "INTEGER", None, None
-    if not leading_zero and all(_INT.match(v) or _DEC.match(v) for v in vals):
-        return "NUMERIC", 18, 4
-    return "STRING", None, None
+    data_type, precision, scale, _ = infer_type_report(values)
+    return data_type, precision, scale

@@ -16,13 +16,18 @@ from src.core.database import get_db_session
 from src.core.llm_provider import get_llm_provider
 from src.core.security import TokenData, get_current_user, require_roles
 from src.knowledge.hybrid_retriever import retriever
-from src.schemas.inference import infer_type, slug_field_name
-from src.schemas.mapping_engine import MappingSuggestionPayload, mapping_engine
+from src.schemas.inference import infer_type_report, slug_field_name
+from src.schemas.mapping_engine import (
+    ColumnMappingCandidate,
+    MappingSuggestionPayload,
+    mapping_engine,
+)
+from src.schemas.mapping_memory import recall as recall_mapping
 from src.schemas.policy_rules import PolicyChunk, PolicyField, extract_policy_rules
 from src.schemas.references import detect_references
 from src.schemas.registry import schema_registry
 from src.schemas.rules import FieldRuleState, suggest_rules
-from src.storage.models import SchemaDefinition, SchemaField
+from src.storage.models import Entity, SchemaDefinition, SchemaField
 
 router = APIRouter(prefix="/schemas", tags=["Schema & Mapping Studio"])
 
@@ -46,6 +51,7 @@ class SchemaMatch(BaseModel):
     matched_fields: int
     required_missing: list[str]
     score: float
+    reason: str | None = None  # why it ranks where it does (e.g. remembered from an earlier import)
 
 
 def _samples(headers: list[str], rows: list[dict[str, Any]]) -> dict[str, list[str]]:
@@ -148,6 +154,31 @@ async def suggest_field_mapping(
     target_field_names = [f.field_name for f in schema_def.fields]
     samples = _samples(req.source_headers, req.sample_rows)
 
+    # A file with these columns was mapped and confirmed before: reuse that mapping.
+    recalled = await recall_mapping(
+        db, current_user.tenant_id, req.source_headers, schema_def.id, {schema_def.id: set(target_field_names)}
+    )
+    memory = recalled[0] if recalled else None
+    if memory is not None and memory.exact and set(memory.mapping) == set(req.source_headers):
+        mappings = [
+            ColumnMappingCandidate(
+                source_column=h,
+                target_field=memory.mapping[h],
+                confidence=1.0,
+                reasoning="Same as your last confirmed import of a file with these columns."
+                if memory.mapping[h]
+                else "Left out in your last confirmed import of a file with these columns.",
+            )
+            for h in req.source_headers
+        ]
+        return MappingSuggestionPayload(
+            schema_id=str(schema_def.id),
+            schema_name=schema_def.name,
+            mappings=mappings,
+            overall_confidence=1.0,
+            requires_user_disambiguation=False,
+        )
+
     suggestions = await mapping_engine.suggest_mappings(
         schema_id=str(schema_def.id),
         schema_name=schema_def.name,
@@ -178,6 +209,21 @@ async def suggest_field_mapping(
         cand.ambiguity_options = []
         cand.references_schema, cand.references_field = ref.schema_name, ref.field_name
         cand.reasoning = f"All sampled values exist in {ref.schema_name}.{ref.field_name}."
+    if memory is not None:
+        # most columns were seen before: the remembered choice wins for those, new columns keep the suggestion
+        taken = {t for t in memory.mapping.values() if t}
+        for cand in suggestions.mappings:
+            if cand.source_column in memory.mapping:
+                cand.target_field = memory.mapping[cand.source_column]
+                cand.confidence = 1.0
+                cand.is_ambiguous = False
+                cand.ambiguity_options = []
+                cand.reasoning = "Same as your last confirmed import of a similar file."
+            elif cand.target_field in taken:
+                cand.target_field = None  # that field already holds a remembered column
+                cand.confidence = 0.0
+                cand.reasoning = "New column since your last import of a similar file."
+        suggestions.requires_user_disambiguation = any(c.is_ambiguous for c in suggestions.mappings)
     return suggestions
 
 
@@ -194,7 +240,32 @@ async def suggest_schema(
         .where(SchemaDefinition.tenant_id == uuid.UUID(current_user.tenant_id))
     )
     ranked: list[SchemaMatch] = []
-    for schema_def in res.scalars().all():
+    all_schemas = list(res.scalars().all())
+    remembered = {
+        r.schema_id: r
+        for r in await recall_mapping(
+            db,
+            current_user.tenant_id,
+            req.source_headers,
+            valid_fields={s.id: {f.field_name for f in s.fields} for s in all_schemas},
+        )
+    }
+    for schema_def in all_schemas:
+        memory = remembered.get(schema_def.id)
+        if memory is not None:
+            # a file with (nearly) these columns was imported into this schema before: it comes first
+            ranked.append(
+                SchemaMatch(
+                    schema_id=str(schema_def.id),
+                    schema_name=schema_def.name,
+                    matched_fields=sum(1 for t in memory.mapping.values() if t),
+                    required_missing=[],
+                    score=round(2 + memory.overlap, 3),
+                    reason="same columns as an earlier import" if memory.exact else
+                    f"{round(memory.overlap * 100)}% of the columns match an earlier import",
+                )
+            )
+            continue
         names = [f.field_name for f in schema_def.fields]
         hits = {
             c.target_field
@@ -334,7 +405,7 @@ async def create_schema(
 
 class NewColumn(BaseModel):
     source_column: str = Field(min_length=1, max_length=255)
-    sample_values: list[str] = Field(default_factory=list, max_length=50)
+    sample_values: list[str] = Field(default_factory=list, max_length=300)  # spread over the whole table
     references_schema: str | None = Field(default=None, max_length=100)
     references_field: str | None = Field(default=None, max_length=100)
 
@@ -347,6 +418,7 @@ class CreatedField(BaseModel):
     source_column: str
     field_name: str
     data_type: str
+    note: str | None = None  # how the type was decided when the sample was not clean
 
 
 class SchemaFromFileRequest(BaseModel):
@@ -356,13 +428,13 @@ class SchemaFromFileRequest(BaseModel):
 
 def _fields_for(
     columns: list[NewColumn], taken: set[str], positions: list[int] | None = None
-) -> list[tuple[NewColumn, SchemaFieldInput]]:
-    out: list[tuple[NewColumn, SchemaFieldInput]] = []
+) -> list[tuple[NewColumn, SchemaFieldInput, str | None]]:
+    out: list[tuple[NewColumn, SchemaFieldInput, str | None]] = []
     for i, col in enumerate(columns):
         position = positions[i] if positions else i + 1  # column number in the file (for unnamed columns)
         name = slug_field_name(col.source_column, taken, position)
         taken.add(name)
-        dtype, precision, scale = infer_type(col.sample_values)
+        dtype, precision, scale, note = infer_type_report(col.sample_values)
         new_field = SchemaFieldInput(field_name=name, data_type=dtype, precision=precision, scale=scale)
         suggestion = suggest_rules(
             FieldRuleState(field_name=name, data_type=dtype, precision=precision),
@@ -377,7 +449,8 @@ def _fields_for(
             new_field.references_field = col.references_field
             new_field.data_type = "STRING"  # keys are compared as text
             new_field.precision = new_field.scale = None
-        out.append((col, new_field))
+            note = None
+        out.append((col, new_field, note))
     return out
 
 
@@ -429,10 +502,12 @@ async def extend_schema(
         else:
             to_create.append(col)
             create_positions.append(position)
-    for col, field in _fields_for(to_create, taken, create_positions):
+    for col, field, note in _fields_for(to_create, taken, create_positions):
         db.add(SchemaField(schema_id=schema_def.id, **field.model_dump()))
         created.append(
-            CreatedField(source_column=col.source_column, field_name=field.field_name, data_type=field.data_type)
+            CreatedField(
+                source_column=col.source_column, field_name=field.field_name, data_type=field.data_type, note=note
+            )
         )
     await db.commit()
     return created
@@ -445,7 +520,7 @@ async def schema_from_file(
     db: AsyncSession = Depends(get_db_session),
 ) -> Any:
     """Create a schema from a spreadsheet's columns (no key, nothing required) when none fits."""
-    fields = [f for _, f in _fields_for(req.columns, set())]
+    fields = [f for _, f, _ in _fields_for(req.columns, set())]
     wanted = {f.field_name for f in fields}
     for existing in await _tenant_schemas(db, current_user.tenant_id):
         if (
@@ -521,6 +596,20 @@ async def _tenant_schemas(db: AsyncSession, tenant_id: str) -> list[SchemaDefini
     return list(res.scalars().all())
 
 
+async def _schemas_with_data(db: AsyncSession, tenant_id: str) -> set[uuid.UUID]:
+    """Schemas of the tenant that have at least one current (approved, not retired) record."""
+    has_rows = (
+        select(Entity.id)
+        .where(Entity.schema_id == SchemaDefinition.id, Entity.is_current.is_(True))
+        .limit(1)
+        .exists()
+    )
+    res = await db.execute(
+        select(SchemaDefinition.id).where(SchemaDefinition.tenant_id == uuid.UUID(tenant_id), has_rows)
+    )
+    return set(res.scalars().all())
+
+
 @router.post("/{schema_id}/suggest-rules", response_model=list[RuleSuggestionOut])
 async def suggest_field_rules(
     schema_id: str,
@@ -533,10 +622,13 @@ async def suggest_field_rules(
     target = next((s for s in schemas if str(s.id) == schema_id), None)
     if target is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Schema definition not found.")
+    # A reference to a schema with no records would block every row ("No Customer with customer_id ...").
+    # Propose it only once the referenced schema holds approved data.
+    with_data = await _schemas_with_data(db, current_user.tenant_id)
     other_keys = {
         f.field_name: (s.name, f.field_name)
         for s in schemas
-        if s.id != target.id
+        if s.id != target.id and s.id in with_data
         for f in s.fields
         if f.is_key
     }

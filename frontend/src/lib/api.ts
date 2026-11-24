@@ -234,6 +234,7 @@ export interface SheetAnalysis {
   reasons: string[];
   skipped: { row: number; reason: string }[];
   region: Record<string, unknown> | null;
+  column_samples: Record<string, string[]>;
 }
 
 export interface FormulaCell {
@@ -260,6 +261,17 @@ export const splitTables = (id: string, tableIds: string[]) =>
     `/projects/jobs/${id}/split-tables`,
     { method: 'POST', body: JSON.stringify({ table_ids: tableIds }) },
   );
+
+export interface DryRunResult {
+  rows_checked: number;
+  fields: { source_column: string; field_name: string; failed: number; share: number; examples: { row: number; value: unknown; message: string }[] }[];
+  warnings: string[];
+}
+
+export const dryRunJob = (
+  id: string,
+  body: { schema_id: string; mapping: Record<string, string>; sheet_name: string | null; region?: Record<string, unknown> | null },
+) => apiFetch<DryRunResult>(`/projects/jobs/${id}/dry-run`, { method: 'POST', body: JSON.stringify(body) });
 
 export const processJob = (
   id: string,
@@ -390,7 +402,7 @@ export interface NewColumn {
 }
 
 export const extendSchema = (schemaId: string, columns: NewColumn[]) =>
-  apiFetch<{ source_column: string; field_name: string; data_type: string }[]>(
+  apiFetch<{ source_column: string; field_name: string; data_type: string; note?: string | null }[]>(
     `/schemas/${schemaId}/extend`,
     { method: 'POST', body: JSON.stringify({ columns }) },
   );

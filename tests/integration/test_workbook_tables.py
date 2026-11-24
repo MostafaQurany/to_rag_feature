@@ -87,6 +87,24 @@ async def test_workbook_tables_split_and_import() -> None:
 
         # this import: the receipts table only
         sid, mapping = await _schema_for(client, h, "Receipts", receipts)
+
+        # dry run: a wrong mapping (receipt numbers into the numeric amount field) is caught before staging
+        swapped = {"Receipt No": mapping["Amount"], "Amount": mapping["Receipt No"], "Customer ID": mapping["Customer ID"]}
+        dry = await client.post(
+            f"/api/v1/projects/jobs/{job['id']}/dry-run",
+            json={"schema_id": sid, "mapping": swapped, "region": receipts["region"]},
+            headers=h,
+        )
+        assert dry.status_code == 200, dry.text
+        report = dry.json()
+        assert report["rows_checked"] == 6
+        assert len(report["warnings"]) == 1 and "'Receipt No'" in report["warnings"][0]
+        ok = await client.post(
+            f"/api/v1/projects/jobs/{job['id']}/dry-run",
+            json={"schema_id": sid, "mapping": mapping, "region": receipts["region"]},
+            headers=h,
+        )
+        assert ok.json()["warnings"] == [] and all(f["failed"] == 0 for f in ok.json()["fields"])
         started = await client.post(
             f"/api/v1/projects/jobs/{job['id']}/process",
             json={"schema_id": sid, "mapping": mapping, "region": receipts["region"]},
@@ -98,6 +116,33 @@ async def test_workbook_tables_split_and_import() -> None:
         assert done["quality"]["total"] == 6
         page = (await client.get(f"/api/v1/staging/{job['id']}/records?limit=50", headers=h)).json()
         assert sorted(r["row_index"] for r in page["items"]) == [5, 6, 7, 8, 9, 10]
+
+        # mapping memory: next month's file with the same columns maps itself, to the same schema
+        ranked = (
+            await client.post(
+                "/api/v1/schemas/suggest-schema", json={"source_headers": receipts["headers"]}, headers=h
+            )
+        ).json()
+        assert ranked[0]["schema_id"] == sid and ranked[0]["reason"] == "same columns as an earlier import"
+        again = (
+            await client.post(
+                "/api/v1/schemas/suggest-mapping",
+                json={"schema_id": sid, "source_headers": ["receipt no", "Customer  ID", "AMOUNT"]},
+                headers=h,
+            )
+        ).json()
+        assert [m["target_field"] for m in again["mappings"]] == list(mapping.values())
+        assert all(m["confidence"] == 1.0 for m in again["mappings"])
+        # one new column: the shared ones are remembered, the new one is not forced onto a taken field
+        wider = ["Receipt No", "Customer ID", "Amount", "Branch"]
+        grown = (
+            await client.post(
+                "/api/v1/schemas/suggest-mapping", json={"schema_id": sid, "source_headers": wider}, headers=h
+            )
+        ).json()
+        by_col = {m["source_column"]: m for m in grown["mappings"]}
+        assert by_col["Amount"]["target_field"] == mapping["Amount"] and by_col["Amount"]["confidence"] == 1.0
+        assert by_col["Branch"]["target_field"] not in set(mapping.values())
 
         # the split import: region comes from its own config, provenance points at the right cells
         sid2, mapping2 = await _schema_for(client, h, "Cheques", cheques)

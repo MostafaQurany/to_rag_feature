@@ -1,13 +1,17 @@
 """Columns with no schema field get fields created automatically; a wrongly added file can be removed."""
 
+import base64
 import io
+import json
 import uuid
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 from openpyxl import Workbook
 
+from src.core.database import tenant_context
 from src.main import app
+from src.storage.models import Entity
 
 
 async def _register(client: AsyncClient) -> dict[str, str]:
@@ -24,6 +28,27 @@ async def _register(client: AsyncClient) -> dict[str, str]:
     )
     assert res.status_code == 201, res.text
     return {"Authorization": f"Bearer {res.json()['access_token']}"}
+
+
+def _tenant_of(h: dict[str, str]) -> str:
+    payload = h["Authorization"].split()[1].split(".")[1]
+    return str(json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["tenant_id"])
+
+
+async def _add_customer(h: dict[str, str], schema_id: str, key: str) -> None:
+    """One approved Customer record (as a committed import would leave it)."""
+    tenant = _tenant_of(h)
+    async with tenant_context(tenant) as db:
+        db.add(
+            Entity(
+                tenant_id=uuid.UUID(tenant),
+                schema_id=uuid.UUID(schema_id),
+                external_key=key,
+                attributes={"customer_id": key},
+                raw_source_values={"customer_id": key},
+                provenance_summary={},
+            )
+        )
 
 
 @pytest.mark.asyncio
@@ -103,14 +128,18 @@ async def test_suggest_and_apply_rules_then_validation_uses_them() -> None:
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         h = await _register(client)
-        await client.post(
-            "/api/v1/schemas",
-            json={
-                "name": "Customer",
-                "fields": [{"field_name": "customer_id", "data_type": "STRING", "is_key": True, "is_required": True}],
-            },
-            headers=h,
-        )
+        customer = (
+            await client.post(
+                "/api/v1/schemas",
+                json={
+                    "name": "Customer",
+                    "fields": [
+                        {"field_name": "customer_id", "data_type": "STRING", "is_key": True, "is_required": True}
+                    ],
+                },
+                headers=h,
+            )
+        ).json()
         loan = (
             await client.post(
                 "/api/v1/schemas",
@@ -126,11 +155,12 @@ async def test_suggest_and_apply_rules_then_validation_uses_them() -> None:
                 headers=h,
             )
         ).json()
-        sug = await client.post(
-            f"/api/v1/schemas/{loan['id']}/suggest-rules",
-            json={"field_names": ["loan_id", "customer_id", "finance_amount", "duration_months"]},
-            headers=h,
-        )
+        names = {"field_names": ["loan_id", "customer_id", "finance_amount", "duration_months"]}
+        # Customer has no records yet: linking to it would block every loan row, so it is not proposed
+        early = await client.post(f"/api/v1/schemas/{loan['id']}/suggest-rules", json=names, headers=h)
+        assert "customer_id" not in {s["field_name"] for s in early.json()}
+        await _add_customer(h, customer["id"], "C-1")
+        sug = await client.post(f"/api/v1/schemas/{loan['id']}/suggest-rules", json=names, headers=h)
         assert sug.status_code == 200, sug.text
         by = {s["field_name"]: s for s in sug.json()}
         assert set(by) == {"customer_id", "finance_amount", "duration_months"}

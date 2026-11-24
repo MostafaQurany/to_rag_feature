@@ -5,6 +5,7 @@ import {
   ApiError,
   analyzeJob,
   splitTables,
+  dryRunJob,
   approveJob,
   createJob,
   getJob,
@@ -46,17 +47,20 @@ import Step8Complete from './Step8Complete';
 
 /** A sheet's columns with the sample values the server uses to infer a type for new fields. */
 function columnsOf(
-  sheet: { headers: string[]; preview_rows: Record<string, unknown>[] },
+  sheet: { headers: string[]; preview_rows: Record<string, unknown>[]; column_samples?: Record<string, string[]> },
   refs: Record<string, { schema: string; field: string }> = {},
 ): NewColumn[] {
   return sheet.headers.map((h) => ({
     source_column: h,
     ...(refs[h] ? { references_schema: refs[h].schema, references_field: refs[h].field } : {}),
-    sample_values: sheet.preview_rows
-      .map((r) => r[h])
-      .filter((v) => v !== null && v !== undefined && v !== '')
-      .map(String)
-      .slice(0, 20),
+    // values sampled over the whole table (server side); the preview's first rows only as a fallback
+    sample_values: (sheet.column_samples?.[h]?.length
+      ? sheet.column_samples[h]
+      : sheet.preview_rows
+          .map((r) => r[h])
+          .filter((v) => v !== null && v !== undefined && v !== '')
+          .map(String)
+    ).slice(0, 300),
   }));
 }
 
@@ -92,6 +96,7 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
   const [extraJobs, setExtraJobs] = useState<{ id: string; title: string }[]>([]);
   const [commitNote, setCommitNote] = useState<string | null>(null);
   const [schemaNotice, setSchemaNotice] = useState<string | null>(null);
+  const [dryRunWarned, setDryRunWarned] = useState<string | null>(null); // mapping already warned about
   const [refs, setRefs] = useState<Record<string, { schema: string; field: string }>>({});
   const [policyRules, setPolicyRules] = useState<PolicyRule[]>([]);
   const [acceptedPolicy, setAcceptedPolicy] = useState<Set<string>>(new Set());
@@ -317,19 +322,36 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
         const newCols = currentSheet.headers.filter((h) => finalMapping[h] === NEW_FIELD);
         if (newCols.length) {
           const wanted = columnsOf(currentSheet, refs).filter((c) => newCols.includes(c.source_column));
-          for (const f of await extendSchema(schemaId, wanted)) finalMapping[f.source_column] = f.field_name;
+          const created = await extendSchema(schemaId, wanted);
+          for (const f of created) finalMapping[f.source_column] = f.field_name;
+          // how each new field's type was decided when the sampled values were not clean
+          const notes = created.filter((f) => f.note).map((f) => `${f.field_name} (${f.data_type.toLowerCase()}): ${f.note}`);
+          if (notes.length) setCommitNote(`New fields: ${notes.join('; ')}`);
           setMapping(finalMapping);
           setSchemas(await listSchemas());
         }
         const chosenRules = ruleSuggestions.filter((r) => acceptedRules.has(r.field_name));
         const chosenPolicy = policyRules.filter((r) => acceptedPolicy.has(`${r.field_name}:${r.rule}`));
         if (chosenRules.length || chosenPolicy.length) await applyRules(schemaId, chosenRules, chosenPolicy);
-        await processJob(job.id, {
+        const request = {
           schema_id: schemaId,
           mapping: finalMapping,
           sheet_name: currentSheet.sheet_name,
           region: currentSheet.region,
-        });
+        };
+        // check the mapping on a sample first: a column that would block most rows is caught before the run
+        const planKey = JSON.stringify([schemaId, finalMapping, currentSheet.table_id]);
+        if (dryRunWarned !== planKey) {
+          const check = await dryRunJob(job.id, request);
+          if (check.warnings.length) {
+            setDryRunWarned(planKey);
+            throw new ApiError(
+              0,
+              `Checked ${check.rows_checked} sampled rows. ${check.warnings.join(' ')} Fix the mapping, or press Process again to continue anyway.`,
+            );
+          }
+        }
+        await processJob(job.id, request);
         let status = 'QUEUED';
         for (let i = 0; i < POLL_MAX; i++) {
           const j = await refreshJob(job.id);

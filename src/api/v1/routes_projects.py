@@ -14,7 +14,9 @@ from src.api.v1.utils import parse_uuid
 from src.core.database import get_db_session
 from src.core.security import TokenData, get_current_user
 from src.parsers.excel_streamer import ExcelStreamParser
+from src.pipeline.dry_run import check_mapping, sample_rows
 from src.pipeline.import_pipeline import SPREADSHEET_TYPE, run_import_pipeline
+from src.schemas.mapping_memory import remember as remember_mapping
 from src.schemas.registry import schema_registry
 from src.storage.file_store import file_store
 from src.storage.models import DocumentFile, ImportJob, SchemaDefinition
@@ -281,6 +283,7 @@ class SheetAnalysis(BaseModel):
     reasons: list[str] = []
     skipped: list[dict[str, Any]] = []
     region: dict[str, Any] | None = None
+    column_samples: dict[str, list[str]] = {}  # up to 300 values per column, spread over the whole table
 
 
 class JobAnalysis(BaseModel):
@@ -365,6 +368,7 @@ async def analyze_job_file(
                 reasons=list(r.get("reasons") or []),
                 skipped=list(r.get("skipped") or []),
                 region=json_safe(t.region) if t.region else None,
+                column_samples=t.column_samples,
             )
         )
     preset = ((job.config or {}).get("region") or {}).get("table_id")
@@ -459,6 +463,50 @@ class ProcessJobRequest(BaseModel):
     region: dict[str, Any] | None = None  # the table chosen in the analysis step (sheet_profiler output)
 
 
+class DryRunFieldOut(BaseModel):
+    source_column: str
+    field_name: str
+    failed: int
+    share: float
+    examples: list[dict[str, Any]]
+
+
+class DryRunResponse(BaseModel):
+    rows_checked: int
+    fields: list[DryRunFieldOut]
+    warnings: list[str]  # columns that would block more than 20% of the sampled rows
+
+
+@router.post("/jobs/{job_id}/dry-run", response_model=DryRunResponse)
+async def dry_run_job(
+    job_id: str,
+    req: ProcessJobRequest,
+    current_user: TokenData = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Validate the mapping on ~1,000 sampled rows before processing; nothing is stored."""
+    job = await _load_job(db, current_user, job_id)
+    file_row = _spreadsheet_of(job)
+    schema_uuid = parse_uuid(req.schema_id, "schema_id")
+    owned = await db.execute(
+        select(SchemaDefinition.id).where(
+            SchemaDefinition.id == schema_uuid, SchemaDefinition.tenant_id == uuid.UUID(current_user.tenant_id)
+        )
+    )
+    if owned.scalar_one_or_none() is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Schema not found.")
+    fields = await schema_registry.get_field_dtos(schema_uuid, db)
+    region = req.region or (job.config or {}).get("region")
+    local_file = await file_store.materialize(file_row.storage_path)
+    rows = await asyncio.to_thread(sample_rows, local_file, req.sheet_name, region)
+    result = await check_mapping(db, current_user.tenant_id, rows, req.mapping, fields)
+    return DryRunResponse(
+        rows_checked=result.rows_checked,
+        fields=[DryRunFieldOut(**vars(c)) for c in result.fields],
+        warnings=result.warnings,
+    )
+
+
 @router.post("/jobs/{job_id}/process", response_model=ImportJobResponse, status_code=status.HTTP_202_ACCEPTED)
 async def process_job(
     job_id: str,
@@ -521,6 +569,8 @@ async def process_job(
         **({"batch_id": (job.config or {})["batch_id"]} if (job.config or {}).get("batch_id") else {}),
     }
     job.error_message = None
+    # the confirmed mapping is remembered: the next file with these columns maps itself
+    await remember_mapping(db, current_user.tenant_id, schema_uuid, headers, req.mapping)
     await db.commit()
     await db.refresh(job, attribute_names=["files"])
 

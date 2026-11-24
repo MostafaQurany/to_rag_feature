@@ -294,6 +294,24 @@ class DeterministicValidator:
         if resolved:
             return resolved.isoformat(), []
 
+        # an ISO date-time (an Excel date cell, an export): the date is kept; a real time of day is not
+        # silently dropped but flagged so a person sees it
+        if len(text) >= 16 and text[4] == "-" and text[7] == "-" and text[10] in "T ":
+            try:
+                stamp = datetime.fromisoformat(text)
+            except ValueError:
+                stamp = None
+            if stamp is not None:
+                if stamp.time() == datetime.min.time():
+                    return stamp.date().isoformat(), []
+                return stamp.date().isoformat(), [
+                    self._error(
+                        row_idx, sf, val, "INVALID_FORMAT",
+                        f"'{val}' has a time of day; only the date {stamp.date().isoformat()} is stored.",
+                        severity="WARNING",
+                    )
+                ]
+
         return None, [
             self._error(
                 row_idx, sf, val, "INVALID_FORMAT",
