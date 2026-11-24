@@ -310,5 +310,10 @@ async def delete_file_and_chunks(
     storage_path = file_row.storage_path
     await db.delete(file_row)
     await db.commit()
-    await file_store.delete(storage_path)
+    # a workbook split into one import per table stores its binary once: keep it while another uses it
+    still_used = (
+        await db.execute(select(DocumentFile.id).where(DocumentFile.storage_path == storage_path).limit(1))
+    ).first()
+    if still_used is None:
+        await file_store.delete(storage_path)
     return {"status": "deleted", "chunks_removed": int(chunks.rowcount or 0)}  # type: ignore[attr-defined]

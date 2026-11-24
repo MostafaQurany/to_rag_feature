@@ -257,15 +257,30 @@ async def remove_file_from_job(
     storage_path = target.storage_path
     await db.delete(target)
     await db.commit()
-    await file_store.delete(storage_path)
+    # tables split into their own imports share the stored file: delete it only when nothing uses it
+    still_used = (
+        await db.execute(select(DocumentFile.id).where(DocumentFile.storage_path == storage_path).limit(1))
+    ).first()
+    if still_used is None:
+        await file_store.delete(storage_path)
     return {"status": "removed"}
 
 
 class SheetAnalysis(BaseModel):
+    """One table found in the workbook (a sheet can hold several)."""
+
     sheet_name: str
     headers: list[str]
     total_rows: int
     preview_rows: list[dict[str, Any]]
+    table_id: str = ""
+    label: str = ""
+    kind: str = "records"  # records | document | ignored
+    selected: bool = True
+    hidden: bool = False
+    reasons: list[str] = []
+    skipped: list[dict[str, Any]] = []
+    region: dict[str, Any] | None = None
 
 
 class JobAnalysis(BaseModel):
@@ -274,6 +289,24 @@ class JobAnalysis(BaseModel):
     sheets: list[SheetAnalysis]
     has_formulas: bool = False
     formulas: list[dict[str, Any]] = []  # {cell, expression, cached_value}; never evaluated
+    preset_table_id: str | None = None  # this import was split from a workbook for one table
+    batch_id: str | None = None
+
+
+def _col_name(index: int) -> str:
+    name = ""
+    index += 1
+    while index:
+        index, rem = divmod(index - 1, 26)
+        name = chr(65 + rem) + name
+    return name
+
+
+def _table_label(region: dict[str, Any] | None, sheet: str, multi: bool) -> str:
+    if not region or not multi:
+        return sheet
+    first = region.get("header_rows") or [region.get("data_start")]
+    return f"{sheet} - table at {_col_name(int(region.get('first_col', 0)))}{first[0]}"
 
 
 @router.get("/jobs/{job_id}/analysis", response_model=JobAnalysis)
@@ -294,27 +327,114 @@ async def analyze_job_file(
     formulas: list[dict[str, Any]] = []
     if has_formulas:
         formulas = await asyncio.to_thread(parser.read_formulas, local_file, None, 50)
+    per_sheet: dict[str, int] = {}
+    for t in doc.tables:
+        per_sheet[t.sheet_name or ""] = per_sheet.get(t.sheet_name or "", 0) + 1
+    sheets: list[SheetAnalysis] = []
+    for t in doc.tables:
+        r = t.region or {}
+        name = t.sheet_name or ""
+        sheets.append(
+            SheetAnalysis(
+                sheet_name=name,
+                headers=t.headers,
+                total_rows=t.total_rows,
+                preview_rows=[json_safe(row) for row in t.rows[:5]],
+                table_id=str(r.get("table_id") or name),
+                label=_table_label(t.region, name, per_sheet[name] > 1),
+                kind=str(r.get("kind") or ("records" if t.headers else "ignored")),
+                selected=bool(r.get("selected", bool(t.headers))),
+                hidden=bool(r.get("hidden", False)),
+                reasons=list(r.get("reasons") or []),
+                skipped=list(r.get("skipped") or []),
+                region=json_safe(t.region) if t.region else None,
+            )
+        )
+    preset = ((job.config or {}).get("region") or {}).get("table_id")
     return JobAnalysis(
         has_formulas=has_formulas,
         formulas=formulas,
         file_id=str(file_row.id),
         file_name=file_row.file_name,
-        sheets=[
-            SheetAnalysis(
-                sheet_name=t.sheet_name or "",
-                headers=t.headers,
-                total_rows=t.total_rows,
-                preview_rows=[json_safe(r) for r in t.rows[:5]],
-            )
-            for t in doc.tables
-        ],
+        sheets=sheets,
+        preset_table_id=preset,
+        batch_id=(job.config or {}).get("batch_id"),
     )
+
+
+class SplitTablesRequest(BaseModel):
+    table_ids: list[str]  # the other tables of this workbook, each imported on its own
+
+
+class SplitTablesResponse(BaseModel):
+    batch_id: str
+    jobs: list[dict[str, str]]  # {id, title, table_id}
+
+
+@router.post("/jobs/{job_id}/split-tables", response_model=SplitTablesResponse)
+async def split_tables(
+    job_id: str,
+    req: SplitTablesRequest,
+    current_user: TokenData = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Create one import per extra table of the workbook, grouped with this one by a batch id.
+
+    Each new import reads the same stored file but only its own table, and then goes through the same
+    mapping, review, approval and rollback as any import.
+    """
+    job = await _load_job(db, current_user, job_id)
+    file_row = _spreadsheet_of(job)
+    local_file = await file_store.materialize(file_row.storage_path)
+    doc = await asyncio.to_thread(ExcelStreamParser().parse_sync, local_file, str(file_row.id), file_row.file_name)
+    by_id = {str((t.region or {}).get("table_id")): t for t in doc.tables if t.region}
+    unknown = [t for t in req.table_ids if t not in by_id]
+    if unknown:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"Unknown tables {unknown}.")
+    config = dict(job.config or {})
+    batch_id = str(config.get("batch_id") or uuid.uuid4())
+    config["batch_id"] = batch_id
+    job.config = config
+    per_sheet: dict[str, int] = {}
+    for t in doc.tables:
+        per_sheet[t.sheet_name or ""] = per_sheet.get(t.sheet_name or "", 0) + 1
+    created: list[dict[str, str]] = []
+    for table_id in dict.fromkeys(req.table_ids):
+        t = by_id[table_id]
+        label = _table_label(t.region, t.sheet_name or "", per_sheet[t.sheet_name or ""] > 1)
+        new_job = ImportJob(
+            tenant_id=job.tenant_id,
+            title=f"{job.title} - {label}",
+            import_mode=job.import_mode,
+            status="QUEUED",
+            created_by_user_id=uuid.UUID(current_user.user_id),
+            config={"batch_id": batch_id, "sheet_name": t.sheet_name, "region": json_safe(t.region)},
+        )
+        db.add(new_job)
+        await db.flush()
+        db.add(
+            DocumentFile(
+                tenant_id=file_row.tenant_id,
+                import_job_id=new_job.id,
+                file_name=file_row.file_name,
+                file_size_bytes=file_row.file_size_bytes,
+                mime_type=file_row.mime_type,
+                storage_path=file_row.storage_path,
+                sha256_hash=file_row.sha256_hash,
+                quarantine_status=file_row.quarantine_status,
+                detected_type=file_row.detected_type,
+            )
+        )
+        created.append({"id": str(new_job.id), "title": new_job.title, "table_id": table_id})
+    await db.commit()
+    return SplitTablesResponse(batch_id=batch_id, jobs=created)
 
 
 class ProcessJobRequest(BaseModel):
     schema_id: str
     mapping: dict[str, str]  # source column header -> target schema field
     sheet_name: str | None = None
+    region: dict[str, Any] | None = None  # the table chosen in the analysis step (sheet_profiler output)
 
 
 @router.post("/jobs/{job_id}/process", response_model=ImportJobResponse, status_code=status.HTTP_202_ACCEPTED)
@@ -346,8 +466,9 @@ async def process_job(
     fields = await schema_registry.get_field_dtos(schema_uuid, db)
     field_names = {f.field_name for f in fields}
 
+    region = req.region or (job.config or {}).get("region")
     headers = await asyncio.to_thread(
-        ExcelStreamParser().read_headers, await file_store.materialize(file_row.storage_path), req.sheet_name
+        ExcelStreamParser().read_headers, await file_store.materialize(file_row.storage_path), req.sheet_name, region
     )
     unknown_sources = [src for src in req.mapping if src not in headers]
     unknown_targets = [t for t in req.mapping.values() if t not in field_names]
@@ -372,8 +493,10 @@ async def process_job(
 
     job.config = {
         "schema_id": str(schema_uuid),
-        "sheet_name": req.sheet_name,
+        "sheet_name": (region or {}).get("sheet") or req.sheet_name,
         "mapping": req.mapping,
+        **({"region": region} if region else {}),
+        **({"batch_id": (job.config or {})["batch_id"]} if (job.config or {}).get("batch_id") else {}),
     }
     job.error_message = None
     await db.commit()

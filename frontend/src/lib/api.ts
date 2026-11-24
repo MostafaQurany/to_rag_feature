@@ -220,11 +220,20 @@ export function uploadFile(jobId: string, file: File) {
   return apiFetch<JobFile>(`/projects/jobs/${jobId}/upload`, { method: 'POST', body: form });
 }
 
+/** One table found in the workbook (a sheet can hold several; titles, totals and notes are left out). */
 export interface SheetAnalysis {
   sheet_name: string;
   headers: string[];
   total_rows: number;
   preview_rows: Record<string, unknown>[];
+  table_id: string;
+  label: string;
+  kind: 'records' | 'document' | 'ignored';
+  selected: boolean;
+  hidden: boolean;
+  reasons: string[];
+  skipped: { row: number; reason: string }[];
+  region: Record<string, unknown> | null;
 }
 
 export interface FormulaCell {
@@ -239,13 +248,26 @@ export interface JobAnalysis {
   sheets: SheetAnalysis[];
   has_formulas: boolean;
   formulas: FormulaCell[];
+  preset_table_id: string | null;
+  batch_id: string | null;
 }
 
 export const analyzeJob = (id: string) => apiFetch<JobAnalysis>(`/projects/jobs/${id}/analysis`);
 
+export const splitTables = (id: string, tableIds: string[]) =>
+  apiFetch<{ batch_id: string; jobs: { id: string; title: string; table_id: string }[] }>(
+    `/projects/jobs/${id}/split-tables`,
+    { method: 'POST', body: JSON.stringify({ table_ids: tableIds }) },
+  );
+
 export const processJob = (
   id: string,
-  body: { schema_id: string; mapping: Record<string, string>; sheet_name: string | null },
+  body: {
+    schema_id: string;
+    mapping: Record<string, string>;
+    sheet_name: string | null;
+    region?: Record<string, unknown> | null;
+  },
 ) =>
   apiFetch<ImportJob>(`/projects/jobs/${id}/process`, {
     method: 'POST',

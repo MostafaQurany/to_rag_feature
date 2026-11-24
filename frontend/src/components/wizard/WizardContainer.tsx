@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ApiError,
   analyzeJob,
+  splitTables,
   approveJob,
   createJob,
   getJob,
@@ -228,7 +229,11 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
   );
 
   const currentSheet = useMemo(
-    () => analysis?.sheets.find((s) => s.sheet_name === sheetName) ?? analysis?.sheets[0] ?? null,
+    () =>
+      analysis?.sheets.find((s) => s.table_id === sheetName) ??
+      analysis?.sheets.find((s) => s.kind === 'records' && s.selected) ??
+      analysis?.sheets[0] ??
+      null,
     [analysis, sheetName],
   );
   const currentSchema = schemas.find((s) => s.id === schemaId) ?? null;
@@ -267,7 +272,8 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
         if (!j.files.length) throw new ApiError(0, 'Upload an .xlsx file first.');
         const a = await analyzeJob(job.id);
         setAnalysis(a);
-        setSheetName((prev) => prev ?? a.sheets[0]?.sheet_name ?? null);
+        // an import split from a workbook opens on its own table
+        setSheetName((prev) => a.preset_table_id ?? prev ?? null);
         goto(3);
       } else if (step === 3) {
         if (!currentSheet) throw new ApiError(0, 'No sheet found in the file.');
@@ -318,7 +324,12 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
         const chosenRules = ruleSuggestions.filter((r) => acceptedRules.has(r.field_name));
         const chosenPolicy = policyRules.filter((r) => acceptedPolicy.has(`${r.field_name}:${r.rule}`));
         if (chosenRules.length || chosenPolicy.length) await applyRules(schemaId, chosenRules, chosenPolicy);
-        await processJob(job.id, { schema_id: schemaId, mapping: finalMapping, sheet_name: currentSheet.sheet_name });
+        await processJob(job.id, {
+          schema_id: schemaId,
+          mapping: finalMapping,
+          sheet_name: currentSheet.sheet_name,
+          region: currentSheet.region,
+        });
         let status = 'QUEUED';
         for (let i = 0; i < POLL_MAX; i++) {
           const j = await refreshJob(job.id);
@@ -445,6 +456,15 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
       if (failures.length) throw new ApiError(0, failures.join(' | '));
     });
 
+  // the workbook's other tables: one import each (same file, own table), grouped by a batch id
+  const onSplitTables = (tableIds: string[]) =>
+    run(async () => {
+      if (!job || !tableIds.length) return;
+      const res = await splitTables(job.id, tableIds);
+      setExtraJobs((prev) => [...prev, ...res.jobs.map((j) => ({ id: j.id, title: j.title }))]);
+      setAnalysis(await analyzeJob(job.id));
+    });
+
   const onRollback = () =>
     run(async () => {
       if (!job) return;
@@ -536,7 +556,14 @@ export default function WizardContainer({ jobId }: { jobId: string }) {
             <Step2Upload files={job?.files ?? []} documents={indexedDocs} extraJobs={extraJobs} onUpload={onUpload} onRemoveFile={onRemoveFile} onRemoveDocument={onRemoveDocument} disabled={busy || !job} />
           )}
           {step === 3 && analysis && (
-            <Step3Analyze analysis={analysis} sheetName={currentSheet?.sheet_name ?? ''} onSheetChange={setSheetName} />
+            <Step3Analyze
+              analysis={analysis}
+              tableId={currentSheet?.table_id ?? ''}
+              onTableChange={setSheetName}
+              onSplit={onSplitTables}
+              splitJobs={extraJobs}
+              disabled={busy}
+            />
           )}
           {step === 4 && currentSheet && (
             <Step4Mapping

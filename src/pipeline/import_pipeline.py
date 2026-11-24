@@ -135,7 +135,10 @@ async def _process(tenant_id: str, job_uuid: uuid.UUID) -> None:
         # Column letters come from the first streamed row: opening the workbook a second time just to read
         # the header cost a full shared-string-table load.
         col_letter: dict[str, str] = {}
-        rows_iter = parser.stream_rows(local_file, sheet_name, with_formulas=with_formulas)
+        skipped_rows: list[dict[str, Any]] = []  # totals / note rows inside the table, with their reason
+        rows_iter = parser.stream_rows(
+            local_file, sheet_name, with_formulas=with_formulas, region=config.get("region"), skipped=skipped_rows
+        )
 
         processed = 0
         spent = {"parse": 0.0, "prepare": 0.0, "insert": 0.0}
@@ -152,7 +155,8 @@ async def _process(tenant_id: str, job_uuid: uuid.UUID) -> None:
                 staged: list[dict[str, Any]] = []
                 if not col_letter and batch:
                     names = [k for k in batch[0] if not k.startswith("_")]
-                    col_letter = {h: get_column_letter(i + 1) for i, h in enumerate(names)}
+                    offset = parser.last_region.first_col if parser.last_region else 0  # table may start at column C
+                    col_letter = {h: get_column_letter(offset + i + 1) for i, h in enumerate(names)}
                 for row in batch:
                     row_idx = int(row["_row_index"])
                     sheet = str(row["_sheet"])
@@ -296,6 +300,9 @@ async def _process(tenant_id: str, job_uuid: uuid.UUID) -> None:
             "columns": [f.field_name for f in fields],  # the review table's columns, O(1) to read later
             "rows_processed": processed,
             "timing_seconds": {k: round(v, 1) for k, v in spent.items()},  # where the time went
+            # nothing is dropped silently: rows read but not imported, and the table that was read
+            "skipped_rows": {"count": len(skipped_rows), "rows": skipped_rows[:200]},
+            **({"region": parser.last_region.to_dict()} if parser.last_region and not config.get("region") else {}),
         }
         job.status = "STAGING"
         job.error_message = None

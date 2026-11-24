@@ -21,6 +21,7 @@ class ParsedTable(BaseModel):
     rows: list[dict[str, Any]] = Field(default_factory=list)
     total_rows: int = 0
     total_cols: int = 0
+    region: dict[str, Any] | None = None  # spreadsheets: where the table sits and why (sheet_profiler)
 
 
 class ParsedSection(BaseModel):

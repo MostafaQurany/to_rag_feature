@@ -12,6 +12,7 @@ from typing import Any
 import openpyxl
 
 from src.parsers.base import BaseDocumentParser, ParsedDocument, ParsedTable
+from src.parsers.sheet_profiler import TableRegion, profile_sheet, skip_reason
 
 # <f>, <f t=...> and namespace-prefixed forms such as <x:f>
 _FORMULA_TAG = re.compile(rb"<(?:[A-Za-z0-9_]+:)?f[\s>/]")
@@ -32,6 +33,7 @@ EXACT_COUNT_LIMIT_BYTES = 20 * 1024 * 1024  # above this, analysis estimates the
 class ExcelStreamParser(BaseDocumentParser):
     def __init__(self, batch_size: int = 500):
         self.batch_size = batch_size
+        self.last_region: TableRegion | None = None
 
     def _normalize_cell_value(self, val: Any) -> Any:
         if val is None:
@@ -63,19 +65,61 @@ class ExcelStreamParser(BaseDocumentParser):
             headers.append(name if count == 1 else f"{name}_{count}")
         return headers
 
+    def resolve_region(self, sheet: Any, region: TableRegion | dict[str, Any] | None = None) -> TableRegion | None:
+        """The table to read: the one given, else the first selected records table the profiler finds."""
+        if isinstance(region, dict):
+            return TableRegion.from_dict(region)
+        if region is not None:
+            return region
+        found = profile_sheet(sheet)
+        for t in found:
+            if t.kind == "records" and t.selected:
+                return t
+        return next((t for t in found if t.kind == "records"), None)
+
     def _iter_sheet(
-        self, sheet: Any
+        self,
+        sheet: Any,
+        region: TableRegion | None = None,
+        skipped: list[dict[str, Any]] | None = None,
     ) -> Iterator[tuple[int, list[str], tuple[Any, ...], bool]]:
-        """Yield (row_idx, headers, row, is_header). Header = first non-empty row."""
-        headers: list[str] | None = None
-        for row_idx, row in enumerate(sheet.iter_rows(values_only=True), start=1):
+        """Yield (row_idx, headers, row, is_header).
+
+        With a region only its rows and columns are read: title lines above, totals/note rows inside
+        (appended to ``skipped`` with their reason) and other tables beside or below are left out.
+        Without one, the header is the first non-empty row (the layout of a plain export).
+        """
+        if region is None:
+            headers: list[str] | None = None
+            for row_idx, row in enumerate(sheet.iter_rows(values_only=True), start=1):
+                if _is_empty_row(row):
+                    continue
+                if headers is None:
+                    headers = self._make_headers(row)
+                    yield row_idx, headers, row, True
+                    continue
+                yield row_idx, headers, row, False
+            return
+        width = region.last_col - region.first_col + 1
+        start = region.data_start
+        yield (region.header_rows[-1] if region.header_rows else start), region.headers, (), True
+        rows = sheet.iter_rows(
+            min_row=start,
+            max_row=region.end_row,
+            min_col=region.first_col + 1,
+            max_col=region.last_col + 1,
+            values_only=True,
+        )
+        for row_idx, row in enumerate(rows, start=start):
+            row = tuple(row) + (None,) * (width - len(row))
             if _is_empty_row(row):
                 continue
-            if headers is None:
-                headers = self._make_headers(row)
-                yield row_idx, headers, row, True
+            reason = skip_reason(row, width)
+            if reason:
+                if skipped is not None:
+                    skipped.append({"row": row_idx, "reason": reason})
                 continue
-            yield row_idx, headers, row, False
+            yield row_idx, region.headers, row, False
 
     def _row_to_dict(
         self, row_idx: int, sheet_title: str, headers: list[str], row: tuple[Any, ...]
@@ -136,12 +180,16 @@ class ExcelStreamParser(BaseDocumentParser):
             wb_f.close()
             wb_v.close()
 
-    def read_headers(self, file_path: str, sheet_name: str | None = None) -> list[str]:
-        """Return the header names of a sheet (first non-empty row)."""
+    def read_headers(
+        self, file_path: str, sheet_name: str | None = None, region: TableRegion | dict[str, Any] | None = None
+    ) -> list[str]:
+        """Return the header names of a table (the given region, else the sheet's main table)."""
         wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
         try:
             sheet = wb[sheet_name] if sheet_name and sheet_name in wb.sheetnames else wb.active
-            for _, headers, _, is_header in self._iter_sheet(sheet):
+            if isinstance(region, dict) and region.get("sheet") in wb.sheetnames:
+                sheet = wb[region["sheet"]]
+            for _, headers, _, is_header in self._iter_sheet(sheet, self.resolve_region(sheet, region)):
                 if is_header:
                     return headers
             return []
@@ -149,23 +197,34 @@ class ExcelStreamParser(BaseDocumentParser):
             wb.close()
 
     def stream_rows(
-        self, file_path: str, sheet_name: str | None = None, with_formulas: bool = False
+        self,
+        file_path: str,
+        sheet_name: str | None = None,
+        with_formulas: bool = False,
+        region: TableRegion | dict[str, Any] | None = None,
+        skipped: list[dict[str, Any]] | None = None,
     ) -> Generator[list[dict[str, Any]], None, None]:
         """Yield batches of rows to prevent memory ballooning under 100k+ rows.
 
-        With ``with_formulas`` each row that has formula cells carries ``_formulas``
-        ({header: expression}); values are always the cached results, never evaluated.
+        Only the table's region is read (given, or the sheet's main table found by the profiler);
+        ``self.last_region`` tells the caller which one, and rows left out (totals, notes) are appended
+        to ``skipped`` with their reason. With ``with_formulas`` each row that has formula cells carries
+        ``_formulas`` ({header: expression}); values are always the cached results, never evaluated.
         """
         wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
         wb_f = openpyxl.load_workbook(file_path, read_only=True, data_only=False) if with_formulas else None
         try:
             sheet = wb[sheet_name] if sheet_name and sheet_name in wb.sheetnames else wb.active
+            if isinstance(region, dict) and region.get("sheet") in wb.sheetnames:
+                sheet = wb[region["sheet"]]
+            resolved = self.resolve_region(sheet, region)
+            self.last_region = resolved
             formula_rows: Iterator[Any] = iter(())
             if wb_f is not None:
-                formula_rows = self._iter_sheet(wb_f[sheet.title])
+                formula_rows = self._iter_sheet(wb_f[sheet.title], resolved)
             pending_formula = next(formula_rows, None)
             batch: list[dict[str, Any]] = []
-            for row_idx, headers, row, is_header in self._iter_sheet(sheet):
+            for row_idx, headers, row, is_header in self._iter_sheet(sheet, resolved, skipped):
                 formula_item = None
                 if wb_f is not None:
                     # Align by row number: a never-calculated formula row can look empty in the
@@ -212,31 +271,36 @@ class ExcelStreamParser(BaseDocumentParser):
         tables: list[ParsedTable] = []
         try:
             for sheet in wb.worksheets:
-                headers: list[str] = []
-                preview_rows: list[dict[str, Any]] = []
-                total_rows = 0
-
-                for row_idx, hdrs, row, is_header in self._iter_sheet(sheet):
-                    if is_header:
-                        headers = hdrs
-                        continue
-                    total_rows += 1
-                    if total_rows <= 100:  # Save top 100 preview rows in AST
-                        preview_rows.append(self._row_to_dict(row_idx, sheet.title, hdrs, row))
-                    elif estimate:
-                        declared = (sheet.max_row or 0) - 1  # minus the header row
-                        total_rows = max(total_rows, declared)
-                        break
-
-                tables.append(
-                    ParsedTable(
-                        sheet_name=sheet.title,
-                        headers=headers,
-                        rows=preview_rows,
-                        total_rows=total_rows,
-                        total_cols=len(headers),
+                regions = [r for r in profile_sheet(sheet) if r.kind != "ignored"]
+                if not regions:
+                    tables.append(ParsedTable(sheet_name=sheet.title))
+                    continue
+                for region in regions:
+                    headers: list[str] = region.headers
+                    preview_rows: list[dict[str, Any]] = []
+                    total_rows = 0
+                    skipped: list[dict[str, Any]] = []
+                    for row_idx, hdrs, row, is_header in self._iter_sheet(sheet, region, skipped):
+                        if is_header:
+                            continue
+                        total_rows += 1
+                        if total_rows <= 100:  # Save top 100 preview rows in AST
+                            preview_rows.append(self._row_to_dict(row_idx, sheet.title, hdrs, row))
+                        elif estimate and region.end_row is None:
+                            total_rows = max(total_rows, region.estimated_rows)
+                            break
+                    info = region.to_dict()
+                    info["skipped"] = skipped[:200]
+                    tables.append(
+                        ParsedTable(
+                            sheet_name=sheet.title,
+                            headers=headers,
+                            rows=preview_rows,
+                            total_rows=total_rows,
+                            total_cols=len(headers),
+                            region=info,
+                        )
                     )
-                )
         finally:
             wb.close()
 
