@@ -89,14 +89,34 @@ export interface CitedAnswer {
   is_grounded: boolean;
   method?: 'structured_sql' | 'retrieval';
   note?: string | null;
+  scope?: string | null; // which files / imports the answer was limited to
 }
 
-export function queryKnowledge(query: string, topK = 5): Promise<CitedAnswer> {
+/** What a question runs over: chosen files and workbook batches (empty = all data). */
+export interface KnowledgeScope {
+  file_ids: string[];
+  batch_ids: string[];
+}
+
+export interface ScopeOption {
+  kind: 'file' | 'batch';
+  id: string;
+  label: string;
+  detail: string;
+}
+
+export function queryKnowledge(query: string, topK = 5, scope?: KnowledgeScope): Promise<CitedAnswer> {
+  const hasScope = scope && (scope.file_ids.length || scope.batch_ids.length);
   return apiFetch<CitedAnswer>('/knowledge/query', {
     method: 'POST',
-    body: JSON.stringify({ query, top_k: topK }),
+    body: JSON.stringify({ query, top_k: topK, ...(hasScope ? { scope } : {}) }),
   });
 }
+
+export const searchScopeOptions = (q: string, offset = 0) =>
+  apiFetch<ScopeOption[]>(
+    `/knowledge/scope-options?q=${encodeURIComponent(q)}&limit=20&offset=${offset}`,
+  );
 
 /* ---------- Auth ---------- */
 

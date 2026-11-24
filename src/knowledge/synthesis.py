@@ -16,6 +16,7 @@ class CitedAnswer(BaseModel):
     # "structured_sql": computed by an exact query; "retrieval": synthesized from top-k excerpts
     method: str = "retrieval"
     note: str | None = None
+    scope: str | None = None  # which files / imports the answer was limited to (None = all data)
 
 
 _SOURCE_RE = re.compile(r"(?:source|المصدر)\s*\[?(\d+)", re.IGNORECASE)

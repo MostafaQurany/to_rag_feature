@@ -205,3 +205,50 @@ async def test_questions_that_name_a_field_reach_exact_sql_and_empty_fields_are_
         cat = await load_catalog(db, tenant_id)
         res = await execute_spec(db, tenant_id, QuerySpec(structured=True, schema_name="Txn", op="sum", field="amount"), cat)
         assert "5 Txn records" in res.answer and "none has a value in 'amount'" in res.answer
+
+
+@pytest.mark.asyncio
+async def test_group_by_top_n_monthly_and_count_distinct() -> None:
+    tenant_id, schema_id = await _tenant_with_txns()
+    async with tenant_context(tenant_id) as db:
+        cat = await load_catalog(db, tenant_id)
+        per = await execute_spec(
+            db, tenant_id, QuerySpec(structured=True, schema_name="Txn", op="sum", field="amount", group_by="customer"), cat
+        )
+        # C-1: 100.10 + 250.25 + 250.25 = 600.60 ; C-2: 999.99 + 5.00 = 1004.99 (largest first)
+        assert per.answer.splitlines()[1:] == ["- C-2: 1004.99", "- C-1: 600.60"]
+        top1 = await execute_spec(
+            db,
+            tenant_id,
+            QuerySpec(structured=True, schema_name="Txn", op="count", group_by="customer", limit=1),
+            cat,
+        )
+        assert top1.answer.splitlines()[1:] == ["- C-1: 3"] and "1 of 2 groups" in (top1.note or "")
+        monthly = await execute_spec(
+            db,
+            tenant_id,
+            QuerySpec(structured=True, schema_name="Txn", op="count", group_by="day", group_period="month"),
+            cat,
+        )
+        assert monthly.answer.splitlines()[1:] == [f"- 2026-0{i}: 1" for i in range(1, 6)]
+        distinct = await execute_spec(
+            db, tenant_id, QuerySpec(structured=True, schema_name="Txn", op="count_distinct", field="customer"), cat
+        )
+        assert distinct.answer.startswith("2 different customer values")
+        with pytest.raises(ValueError):
+            validate_spec(QuerySpec(structured=True, schema_name="Txn", op="count", group_by="amount", group_period="month"), cat)
+
+
+@pytest.mark.asyncio
+async def test_original_headers_become_field_labels() -> None:
+    from src.knowledge.structured_query import _catalog_text, mentions_catalog
+    from src.schemas.mapping_memory import remember
+
+    tenant_id, schema_id = await _tenant_with_txns()
+    async with tenant_context(tenant_id) as db:
+        await remember(db, tenant_id, uuid.UUID(schema_id), ["رقم", "العميل", "المبلغ"], {"رقم": "record_id", "العميل": "customer", "المبلغ": "amount"})
+    async with tenant_context(tenant_id) as db:
+        cat = await load_catalog(db, tenant_id)
+    assert cat["Txn"]["labels"]["amount"] == ["المبلغ"]
+    assert "amount (NUMERIC; headers: المبلغ)" in _catalog_text(cat)
+    assert mentions_catalog("ايه المبلغ بتاع C-1", cat)

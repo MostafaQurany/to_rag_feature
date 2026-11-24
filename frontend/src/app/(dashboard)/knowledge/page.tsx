@@ -1,6 +1,7 @@
 'use client';
 
 import RichAnswer, { isolateLtr } from '@/components/RichAnswer';
+import ScopePicker from '@/components/ScopePicker';
 import React, { useEffect, useState } from 'react';
 import {
   ApiError,
@@ -15,6 +16,7 @@ import {
   getSuggestions,
   type Citation,
   type KnowledgeFile,
+  type KnowledgeScope,
 } from '@/lib/api';
 import { useSession } from '@/lib/session';
 
@@ -25,6 +27,7 @@ interface SearchResult {
   is_grounded: boolean;
   method?: 'structured_sql' | 'retrieval';
   note?: string | null;
+  scope?: string | null;
   asked_at: string;
 }
 
@@ -48,6 +51,10 @@ export default function KnowledgePage() {
   const [docError, setDocError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [suggestions, setSuggestions] = useState<string[]>([]);
+  const [scope, setScope] = useState<{ scope: KnowledgeScope; labels: Record<string, string> }>({
+    scope: { file_ids: [], batch_ids: [] },
+    labels: {},
+  });
 
   const refreshSuggestions = async () => {
     try {
@@ -110,7 +117,7 @@ export default function KnowledgePage() {
     setLoading(true);
     setError(null);
     try {
-      const data = await queryKnowledge(q, 5);
+      const data = await queryKnowledge(q, 5, scope.scope);
       setResults((prev) => [
         {
           query: q,
@@ -119,6 +126,7 @@ export default function KnowledgePage() {
           is_grounded: data.is_grounded,
           method: data.method,
           note: data.note,
+          scope: data.scope,
           asked_at: new Date().toLocaleTimeString(),
         },
         ...prev,
@@ -247,6 +255,7 @@ export default function KnowledgePage() {
       </section>
 
       <div className="bg-white p-4 rounded-2xl border border-gray-200 shadow-sm space-y-3">
+        <ScopePicker value={scope} onChange={setScope} />
         <div className="flex gap-2">
           <input
             type="text"
@@ -329,6 +338,12 @@ export default function KnowledgePage() {
               )}
               <RichAnswer text={res.answer} />
             </div>
+
+            {res.scope && (
+              <div className="text-[11px] px-3 py-1.5 rounded-lg border bg-blue-50 border-blue-200 text-blue-900">
+                {isolateLtr(res.scope)}
+              </div>
+            )}
 
             {res.note && (
               <div

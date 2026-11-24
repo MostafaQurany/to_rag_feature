@@ -55,8 +55,9 @@ class HybridRetriever:
         db: AsyncSession,
         top_k: int = 5,
         only_published: bool = True,
+        file_ids: list[uuid.UUID] | None = None,
     ) -> list[RetrievedChunk]:
-        """Search chunks of the active embedding model for one tenant."""
+        """Search chunks of the active embedding model for one tenant (optionally only these files)."""
         tenant_uuid = uuid.UUID(tenant_id)
         top_k = max(1, min(top_k, settings.retrieval_max_top_k))
         candidates = max(top_k * 4, 20)
@@ -72,6 +73,10 @@ class HybridRetriever:
             "dim": embedder.dimension,
             "limit": candidates,
         }
+        in_scope = ""
+        if file_ids is not None:
+            base_params["file_ids"] = file_ids
+            in_scope = "AND file_id = ANY(:file_ids)"
 
         vector_rows = (
             await db.execute(
@@ -84,6 +89,7 @@ class HybridRetriever:
                       AND embedding IS NOT NULL
                       AND embedding_model = :model
                       AND embedding_dimension = :dim
+                      """ + in_scope + """
                     ORDER BY embedding <=> CAST(:query_vec AS vector)
                     LIMIT :limit
                 """),
@@ -106,6 +112,7 @@ class HybridRetriever:
                           AND embedding_model = :model
                           AND embedding_dimension = :dim
                           AND to_tsvector('simple', translate(content, '-_/.:|', '      ')) @@ to_tsquery('simple', :tsquery)
+                          """ + in_scope + """
                         ORDER BY rank DESC
                         LIMIT :limit
                     """),

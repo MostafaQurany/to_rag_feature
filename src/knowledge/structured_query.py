@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from src.core.llm_provider import BaseLLMProvider, get_llm_provider
-from src.storage.models import Entity, SchemaDefinition
+from src.storage.models import Entity, MappingMemory, SchemaDefinition
 
 MAX_LIST_ROWS = 20
 MAX_CITATIONS = 10
@@ -48,15 +48,22 @@ class Filter(BaseModel):
     value: str
 
 
+OPS = ["count", "count_distinct", "sum", "avg", "min", "max", "list"]
+MAX_GROUPS = 60
+
+
 class QuerySpec(BaseModel):
     structured: bool
     schema_name: str = ""
-    op: Literal["count", "sum", "avg", "min", "max", "list"] = "count"
+    op: Literal["count", "count_distinct", "sum", "avg", "min", "max", "list"] = "count"
     field: str | None = None
     filters: list[Filter] = Field(default_factory=list)
     order_by: str | None = None
     order: Literal["asc", "desc"] = "desc"
     limit: int = MAX_LIST_ROWS
+    # "total amount per customer", "top 10 customers", "monthly totals": one row per group
+    group_by: str | None = None
+    group_period: Literal["month", "year"] | None = None  # only with a DATE group_by
 
 
 class StructuredAnswer(BaseModel):
@@ -78,7 +85,7 @@ def _planner_schema(catalog: Catalog) -> dict[str, Any]:
         "properties": {
             "structured": {"type": "boolean"},
             "schema_name": {"type": "string", "enum": schema_names},
-            "op": {"type": "string", "enum": ["count", "sum", "avg", "min", "max", "list"]},
+            "op": {"type": "string", "enum": OPS},
             "field": nullable_field,
             "filters": {
                 "type": "array",
@@ -95,8 +102,13 @@ def _planner_schema(catalog: Catalog) -> dict[str, Any]:
             "order_by": nullable_field,
             "order": {"type": "string", "enum": ["asc", "desc"]},
             "limit": {"type": "integer"},
+            "group_by": nullable_field,
+            "group_period": {"anyOf": [{"type": "string", "enum": ["month", "year"]}, {"type": "null"}]},
         },
-        "required": ["structured", "schema_name", "op", "field", "filters", "order_by", "order", "limit"],
+        "required": [
+            "structured", "schema_name", "op", "field", "filters", "order_by", "order", "limit",
+            "group_by", "group_period",
+        ],
     }
 
 
@@ -118,6 +130,10 @@ def mentions_catalog(question: str, catalog: Catalog) -> bool:
             if len(field_name) >= 4 and re.search(
                 rf"(?<![a-z0-9_]){re.escape(field_name.casefold())}(?![a-z0-9_])", low
             ):
+                return True
+        # the original spreadsheet headers ("المبلغ", "Amount (EGP)") name the field just as well
+        for labels in entry.get("labels", {}).values():
+            if any(len(lb) >= 3 and lb.casefold() in low for lb in labels):
                 return True
     return False
 
@@ -142,19 +158,43 @@ async def load_catalog(db: AsyncSession, tenant_id: str) -> Catalog:
         .all()
     )
     catalog: Catalog = {}
+    by_id: dict[uuid.UUID, str] = {}
     for sd in sorted(rows, key=lambda s: s.version):
-        entry = catalog.setdefault(sd.name, {"ids": [], "fields": {}})
+        entry = catalog.setdefault(sd.name, {"ids": [], "fields": {}, "labels": {}})
         entry["ids"].append(sd.id)
+        by_id[sd.id] = sd.name
         # the newest version wins for a field's type
         for f in sd.fields:
             entry["fields"][f.field_name] = f.data_type.upper()
+    # labels: the spreadsheet headers confirmed for each field (mapping memory), e.g. amount <- "المبلغ"
+    memories = (
+        await db.execute(
+            select(MappingMemory.schema_id, MappingMemory.mapping).where(
+                MappingMemory.tenant_id == uuid.UUID(tenant_id)
+            )
+        )
+    ).all()
+    for schema_id, mapping in memories:
+        name = by_id.get(schema_id)
+        if name is None:
+            continue
+        labels = catalog[name]["labels"]
+        for header, field in (mapping or {}).items():
+            if field and field in catalog[name]["fields"] and header != field:
+                bucket = labels.setdefault(field, [])
+                if header not in bucket and len(bucket) < 6:
+                    bucket.append(header)
     return catalog
 
 
 def _catalog_text(catalog: Catalog) -> str:
     lines = []
     for name, entry in catalog.items():
-        cols = ", ".join(f"{f} ({t})" for f, t in entry["fields"].items())
+        labels = entry.get("labels", {})
+        cols = ", ".join(
+            f"{f} ({t}{'; headers: ' + ' / '.join(labels[f]) if labels.get(f) else ''})"
+            for f, t in entry["fields"].items()
+        )
         lines.append(f"- {name}: {cols}")
     return "\n".join(lines)
 
@@ -176,7 +216,12 @@ Tables and fields:
 
 Rules:
 - Use only the table and field names listed above, spelled exactly.
-- op is one of count, sum, avg, min, max, list. sum/avg/min/max need a numeric or date field.
+- op is one of count, count_distinct, sum, avg, min, max, list. sum/avg need a numeric field; min/max a
+  numeric or date field; count_distinct counts different values of field ("how many customers paid").
+- A field's "headers" are the column names people use for it in their spreadsheets; match questions to them.
+- "per / by / for each / لكل / حسب" means group_by that field; "monthly / per month / شهري" means group_by a
+  date field with group_period=month ("yearly" -> year). With group_by, "top N" sets limit=N and order=desc,
+  "bottom N" order=asc. Without grouping leave group_by and group_period null.
 - For "list" you may set order_by (a field) and order (asc/desc). Leave limit at {MAX_LIST_ROWS}.
 - Put every condition in filters as {{field, op, value}}; value is always a string. Dates are YYYY-MM-DD.
 - "highest/largest/most expensive" means op=max on that field, "lowest/smallest" means op=min.
@@ -226,6 +271,17 @@ def validate_spec(spec: QuerySpec, catalog: Catalog) -> dict[str, str]:
     if spec.op in {"min", "max"}:
         if spec.field not in fields or fields[spec.field] not in ORDERED_TYPES:
             raise ValueError("min/max need a numeric or date field")
+    if spec.op == "count_distinct" and spec.field not in fields:
+        raise ValueError("count_distinct needs a field")
+    if spec.group_by is not None:
+        if spec.group_by not in fields:
+            raise ValueError(f"unknown group_by '{spec.group_by}'")
+        if spec.op == "list":
+            raise ValueError("list cannot be grouped")
+        if spec.group_period and fields[spec.group_by] != "DATE":
+            raise ValueError("group_period needs a date field")
+    elif spec.group_period:
+        raise ValueError("group_period needs group_by")
     if spec.order_by is not None and spec.order_by not in fields:
         raise ValueError(f"unknown order_by '{spec.order_by}'")
     for flt in spec.filters:
@@ -275,13 +331,17 @@ def _column(field: str, data_type: str) -> Any:
     return raw
 
 
-def _conditions(tenant_id: str, spec: QuerySpec, entry: dict[str, Any]) -> list[Any]:
+def _conditions(
+    tenant_id: str, spec: QuerySpec, entry: dict[str, Any], job_ids: list[uuid.UUID] | None = None
+) -> list[Any]:
     fields: dict[str, str] = entry["fields"]
     conds: list[Any] = [
         Entity.tenant_id == uuid.UUID(tenant_id),
         Entity.schema_id.in_(entry["ids"]),
         Entity.is_current.is_(True),
     ]
+    if job_ids is not None:
+        conds.append(Entity.import_job_id.in_(job_ids))  # the files / imports the question is scoped to
     for flt in spec.filters:
         col = _column(flt.field, fields[flt.field])
         value = _coerce(flt.value, fields[flt.field])
@@ -335,15 +395,71 @@ async def execute_spec(
     catalog: Catalog,
     *,
     arabic: bool = False,
+    job_ids: list[uuid.UUID] | None = None,
+) -> StructuredAnswer:
+    answer = await _execute(db, tenant_id, spec, catalog, arabic, job_ids)
+    if job_ids is None and spec.op in {"count", "sum"} and not spec.group_by:
+        # the same question over many imports: say how much each file contributes
+        answer.answer += await _per_file(db, tenant_id, spec, catalog, arabic)
+    return answer
+
+
+async def _per_file(db: AsyncSession, tenant_id: str, spec: QuerySpec, catalog: Catalog, arabic: bool) -> str:
+    entry = catalog[spec.schema_name]
+    fields: dict[str, str] = entry["fields"]
+    where = and_(*_conditions(tenant_id, spec, entry))
+    value = func.count() if spec.op == "count" else func.sum(_column(spec.field or "", fields.get(spec.field or "", "")))
+    file_name = Entity.provenance_summary["file_name"].astext
+    rows = (
+        await db.execute(
+            select(file_name.label("f"), value.label("v")).where(where).group_by(file_name).order_by(value.desc().nulls_last())
+        )
+    ).all()
+    if len(rows) < 2:
+        return ""
+    shown = rows[:5]
+    lines = [f"- {r.f or '?'}: {_fmt(r.v) if r.v is not None else '—'}" for r in shown]
+    if len(rows) > len(shown):
+        rest = [r.v for r in rows[len(shown):] if r.v is not None]
+        total = sum(rest, Decimal(0)) if rest else 0
+        lines.append(
+            f"- {len(rows) - len(shown)} {'ملفات أخرى' if arabic else 'other files'}: {_fmt(total)}"
+        )
+    head = "حسب الملف:" if arabic else "By file:"
+    return "\n\n" + head + "\n" + "\n".join(lines)
+
+
+async def _execute(
+    db: AsyncSession,
+    tenant_id: str,
+    spec: QuerySpec,
+    catalog: Catalog,
+    arabic: bool,
+    job_ids: list[uuid.UUID] | None,
 ) -> StructuredAnswer:
     fields = validate_spec(spec, catalog)
     entry = catalog[spec.schema_name]
-    conds = _conditions(tenant_id, spec, entry)
+    conds = _conditions(tenant_id, spec, entry, job_ids)
     where = and_(*conds)
     scope = _describe_filters(spec, arabic)
     name = spec.schema_name
 
     total = (await db.execute(select(func.count()).select_from(Entity).where(where))).scalar_one()
+
+    if spec.group_by:
+        return await _grouped(db, spec, fields, where, total, scope, arabic)
+
+    if spec.op == "count_distinct":
+        assert spec.field is not None
+        distinct = (
+            await db.execute(select(func.count(func.distinct(Entity.attributes[spec.field].astext))).where(where))
+        ).scalar_one()
+        text = (
+            f"عدد القيم المختلفة لـ {spec.field} في {name}{scope}: {distinct} (من {total} سجل)."
+            if arabic
+            else f"{distinct} different {spec.field} values across {total} {name} records{scope}."
+        )
+        return StructuredAnswer(answer=text, citations=[], note=_method_note(arabic))
 
     if spec.op == "count":
         text = (
@@ -445,6 +561,75 @@ async def execute_spec(
     )
 
 
+async def _grouped(
+    db: AsyncSession,
+    spec: QuerySpec,
+    fields: dict[str, str],
+    where: Any,
+    total: int,
+    scope: str,
+    arabic: bool,
+) -> StructuredAnswer:
+    """One aggregate per group ("total amount per customer", "monthly count"), top-N or chronological."""
+    assert spec.group_by is not None
+    name = spec.schema_name
+    raw = Entity.attributes[spec.group_by].astext
+    if spec.group_period:
+        fmt = "YYYY-MM" if spec.group_period == "month" else "YYYY"
+        group: Any = func.to_char(cast(raw, Date), fmt)
+    else:
+        group = raw
+    if spec.op == "count":
+        agg: Any = func.count()
+    elif spec.op == "count_distinct":
+        assert spec.field is not None
+        agg = func.count(func.distinct(Entity.attributes[spec.field].astext))
+    else:
+        assert spec.field is not None
+        agg_fns: dict[str, Any] = {"sum": func.sum, "avg": func.avg, "min": func.min, "max": func.max}
+        agg = agg_fns[spec.op](_column(spec.field, fields[spec.field]))
+    g, v = group.label("g"), agg.label("v")
+    groups = (
+        await db.execute(select(func.count(func.distinct(group))).where(where))
+    ).scalar_one()
+    stmt = select(g, v).where(where).group_by(group)
+    if spec.group_period:
+        limit = MAX_GROUPS  # a time series reads in date order
+        stmt = stmt.order_by(group.asc().nulls_last())
+    else:
+        limit = max(1, min(spec.limit or MAX_LIST_ROWS, MAX_GROUPS))
+        stmt = stmt.order_by(v.desc().nulls_last() if spec.order == "desc" else v.asc().nulls_last(), group)
+    rows = (await db.execute(stmt.limit(limit))).all()
+    if not rows:
+        text = f"لا توجد سجلات {name}{scope}." if arabic else f"No {name} records{scope}."
+        return StructuredAnswer(answer=text, citations=[], note=_method_note(arabic))
+
+    def shown(value: Any) -> str:
+        if isinstance(value, Decimal) and spec.op == "avg":
+            value = value.quantize(Decimal("0.0001"))
+        return "—" if value is None else _fmt(value)
+
+    what = spec.op if spec.op in {"count", "count_distinct"} else f"{spec.op} of {spec.field}"
+    per = spec.group_by + (f" ({spec.group_period})" if spec.group_period else "")
+    empty = "(بدون قيمة)" if arabic else "(no value)"
+    lines = [f"- {r.g if r.g is not None else empty}: {shown(r.v)}" for r in rows]
+    if arabic:
+        what_ar = {"count": "العدد", "count_distinct": "عدد القيم المختلفة"}.get(
+            spec.op, f"{label_ar({'sum': 'sum', 'avg': 'average', 'min': 'minimum', 'max': 'maximum'}[spec.op])} {spec.field}"
+        )
+        head = f"{what_ar} لكل {per} في {name}{scope} ({len(rows)} من {groups} مجموعة، {total} سجل):"
+    else:
+        head = f"{what} per {per} in {name}{scope} ({len(rows)} of {groups} groups, {total} records):"
+    note = _method_note(arabic)
+    if groups > len(rows):
+        note += (
+            f" معروض {len(rows)} مجموعة فقط من {groups}."
+            if arabic
+            else f" Only {len(rows)} of {groups} groups are shown."
+        )
+    return StructuredAnswer(answer=head + "\n" + "\n".join(lines), citations=[], note=note)
+
+
 def label_ar(label: str) -> str:
     return {"sum": "مجموع", "average": "متوسط", "minimum": "أقل قيمة لـ", "maximum": "أعلى قيمة لـ"}.get(
         label, label
@@ -469,6 +654,7 @@ async def try_structured_answer(
     tenant_id: str,
     question: str,
     llm: BaseLLMProvider | None = None,
+    job_ids: list[uuid.UUID] | None = None,
 ) -> StructuredAnswer | None:
     """Return an exact answer, or None so the caller falls back to document retrieval."""
     catalog = await load_catalog(db, tenant_id)
@@ -478,7 +664,7 @@ async def try_structured_answer(
     if spec is None:
         return None
     try:
-        return await execute_spec(db, tenant_id, spec, catalog, arabic=is_arabic(question))
+        return await execute_spec(db, tenant_id, spec, catalog, arabic=is_arabic(question), job_ids=job_ids)
     except (ValueError, DBAPIError):
         await db.rollback()
         return None

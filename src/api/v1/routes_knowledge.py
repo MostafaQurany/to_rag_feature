@@ -17,13 +17,14 @@ from src.knowledge.embeddings import EmbeddingDimensionError
 from src.knowledge.entity_lookup import lookup_entities
 from src.knowledge.hybrid_retriever import retriever
 from src.knowledge.indexing import insert_chunks
+from src.knowledge.scope import ScopeRequest, resolve_scope
 from src.knowledge.structured_query import is_arabic, looks_analytical, try_structured_answer
 from src.knowledge.suggestions import build_suggestions
 from src.knowledge.summarize import looks_like_summary, summarize_documents
 from src.knowledge.synthesis import CitedAnswer, synthesizer
 from src.parsers import get_parser_for_file
 from src.storage.file_store import file_store
-from src.storage.models import DocumentChunk, DocumentFile
+from src.storage.models import DocumentChunk, DocumentFile, ImportJob
 
 router = APIRouter(prefix="/knowledge", tags=["AI Knowledge Search & pgvector RAG"])
 
@@ -33,6 +34,7 @@ REVIEW_ROLES = ("ADMIN", "REVIEWER")
 class KnowledgeQueryRequest(BaseModel):
     query: str = Field(min_length=1, max_length=2000)
     top_k: int = Field(default=5, ge=1, le=settings.retrieval_max_top_k)
+    scope: ScopeRequest | None = None  # files / imports / batches the question runs over (default: all)
 
 
 class IndexTextRequest(BaseModel):
@@ -106,37 +108,58 @@ async def query_knowledge_base(
     current_user: TokenData = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> Any:
-    """Exact SQL for counts/sums/extremes/filters; otherwise hybrid search answered with citations."""
+    """Exact SQL for counts/sums/extremes/filters; otherwise hybrid search answered with citations.
+
+    A scope (chosen files, imports or batches, or a file named in the question) limits every path.
+    """
+    arabic = is_arabic(req.query)
+    scope = await resolve_scope(db, current_user.tenant_id, req.scope, req.query)
+    jobs = scope.job_ids if scope is not None else None
+    files = scope.file_ids if scope is not None else None
+    scope_label = scope.label(arabic) if scope is not None else None
+
+    def scoped(answer: CitedAnswer) -> CitedAnswer:
+        answer.scope = scope_label
+        return answer
+
     if looks_like_summary(req.query):
-        summary = await summarize_documents(db, current_user.tenant_id, arabic=is_arabic(req.query))
-        if summary is not None:
-            return CitedAnswer(
-                query=req.query,
-                answer=summary.answer,
-                citations=summary.citations,
-                is_grounded=True,
-                method="document_summary",
-                note=summary.note,
-            )
-    exact = await try_structured_answer(db, current_user.tenant_id, req.query)
-    if exact is not None:
-        return CitedAnswer(
-            query=req.query,
-            answer=exact.answer,
-            citations=exact.citations,
-            is_grounded=True,
-            method="structured_sql",
-            note=exact.note,
+        summary = await summarize_documents(
+            db, current_user.tenant_id, arabic=arabic, file_ids=files, job_ids=jobs
         )
-    record = await lookup_entities(db, current_user.tenant_id, req.query, arabic=is_arabic(req.query))
+        if summary is not None:
+            return scoped(
+                CitedAnswer(
+                    query=req.query,
+                    answer=summary.answer,
+                    citations=summary.citations,
+                    is_grounded=True,
+                    method="document_summary",
+                    note=summary.note,
+                )
+            )
+    exact = await try_structured_answer(db, current_user.tenant_id, req.query, job_ids=jobs)
+    if exact is not None:
+        return scoped(
+            CitedAnswer(
+                query=req.query,
+                answer=exact.answer,
+                citations=exact.citations,
+                is_grounded=True,
+                method="structured_sql",
+                note=exact.note,
+            )
+        )
+    record = await lookup_entities(db, current_user.tenant_id, req.query, arabic=arabic, job_ids=jobs)
     if record is not None:
-        return CitedAnswer(
-            query=req.query,
-            answer=record.answer,
-            citations=record.citations,
-            is_grounded=True,
-            method="entity_lookup",
-            note=record.note,
+        return scoped(
+            CitedAnswer(
+                query=req.query,
+                answer=record.answer,
+                citations=record.citations,
+                is_grounded=True,
+                method="entity_lookup",
+                note=record.note,
+            )
         )
     try:
         chunks = await retriever.search(
@@ -145,6 +168,7 @@ async def query_knowledge_base(
             db=db,
             top_k=req.top_k,
             only_published=True,
+            file_ids=files,
         )
     except (EmbeddingDimensionError, ValueError, RuntimeError) as exc:
         raise HTTPException(
@@ -161,7 +185,61 @@ async def query_knowledge_base(
             if is_arabic(req.query)
             else f"Based on the {n} closest rows only; it may not cover every record. To cover all records ask e.g. 'how many ...' or 'list all ...'."
         )
-    return answer
+    return scoped(answer)
+
+
+class ScopeOption(BaseModel):
+    kind: str  # file | batch
+    id: str
+    label: str
+    detail: str
+
+
+@router.get("/scope-options", response_model=list[ScopeOption])
+async def scope_options(
+    q: str = "",
+    limit: int = 20,
+    offset: int = 0,
+    current_user: TokenData = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Any:
+    """Files and import batches matching a search, paged on the server (works with thousands of files)."""
+    tenant = uuid.UUID(current_user.tenant_id)
+    limit = max(1, min(limit, 50))
+    like = f"%{q.strip()}%"
+    files = (
+        await db.execute(
+            select(DocumentFile.id, DocumentFile.file_name, DocumentFile.detected_type, DocumentFile.created_at)
+            .where(DocumentFile.tenant_id == tenant, DocumentFile.file_name.ilike(like))
+            .order_by(DocumentFile.created_at.desc())
+            .offset(max(offset, 0))
+            .limit(limit)
+        )
+    ).all()
+    out = [
+        ScopeOption(
+            kind="file",
+            id=str(fid),
+            label=name,
+            detail=f"{'spreadsheet' if kind == 'SPREADSHEET' else 'document'} · {created.date().isoformat()}",
+        )
+        for fid, name, kind, created in files
+    ]
+    if offset == 0:
+        batch = ImportJob.config["batch_id"].astext
+        batches = (
+            await db.execute(
+                select(batch, func.min(ImportJob.title), func.count())
+                .where(ImportJob.tenant_id == tenant, batch.isnot(None), ImportJob.title.ilike(like))
+                .group_by(batch)
+                .limit(10)
+            )
+        ).all()
+        out += [
+            ScopeOption(kind="batch", id=str(b), label=title, detail=f"workbook batch · {n} imports")
+            for b, title, n in batches
+        ]
+    return out
 
 
 @router.get("/suggestions", response_model=list[str])

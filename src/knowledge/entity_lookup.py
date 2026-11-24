@@ -31,7 +31,7 @@ def identifiers_in(question: str) -> list[str]:
 
 
 async def lookup_entities(
-    db: AsyncSession, tenant_id: str, question: str, *, arabic: bool
+    db: AsyncSession, tenant_id: str, question: str, *, arabic: bool, job_ids: list[uuid.UUID] | None = None
 ) -> StructuredAnswer | None:
     """Records whose key or text fields equal an identifier in the question, or None."""
     tokens = identifiers_in(question)
@@ -58,6 +58,10 @@ async def lookup_entities(
     for token in tokens:
         spellings = list(dict.fromkeys([token, token.upper(), token.lower()]))
         params: dict[str, object] = {"t": tenant}
+        in_scope = ""
+        if job_ids is not None:
+            params["jobs"] = job_ids
+            in_scope = "AND e.import_job_id = ANY(:jobs)"
         clauses = []
         for fi, field in enumerate(fields):
             for si, spelling in enumerate(spellings):
@@ -71,7 +75,7 @@ async def lookup_entities(
                     WITH hit AS MATERIALIZED (
                         SELECT e.id, e.schema_id, e.attributes, e.provenance_summary
                         FROM entities e
-                        WHERE e.tenant_id = :t AND e.is_current AND ({' OR '.join(clauses)})
+                        WHERE e.tenant_id = :t AND e.is_current {in_scope} AND ({' OR '.join(clauses)})
                         LIMIT 25
                     )
                     SELECT hit.id, d.name AS schema_name, hit.attributes, hit.provenance_summary

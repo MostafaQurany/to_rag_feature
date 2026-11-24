@@ -97,14 +97,18 @@ TEXT>>>"""
     return resp.content.strip()
 
 
-async def _document_files(db: AsyncSession, tenant_id: str) -> list[tuple[str, str, str]]:
+async def _document_files(
+    db: AsyncSession, tenant_id: str, file_ids: list[uuid.UUID] | None = None
+) -> list[tuple[str, str, str]]:
     """(file_name, text, pages) for each file that has published chunks, oldest first."""
     tenant_uuid = uuid.UUID(tenant_id)
+    in_scope = [DocumentFile.id.in_(file_ids)] if file_ids is not None else []
     files = (
         await db.execute(
             select(DocumentFile)
             .where(
                 DocumentFile.tenant_id == tenant_uuid,
+                *in_scope,
                 DocumentFile.id.in_(
                     select(DocumentChunk.file_id).where(
                         DocumentChunk.tenant_id == tenant_uuid, DocumentChunk.is_published.is_(True)
@@ -130,14 +134,17 @@ async def _document_files(db: AsyncSession, tenant_id: str) -> list[tuple[str, s
     return out
 
 
-async def _spreadsheets(db: AsyncSession, tenant_id: str, arabic: bool) -> list[FileSummary]:
+async def _spreadsheets(
+    db: AsyncSession, tenant_id: str, arabic: bool, job_ids: list[uuid.UUID] | None = None
+) -> list[FileSummary]:
     """One deterministic summary per imported spreadsheet (committed, current records only)."""
     tenant_uuid = uuid.UUID(tenant_id)
     file_name = Entity.provenance_summary["file_name"].astext
+    in_scope = [Entity.import_job_id.in_(job_ids)] if job_ids is not None else []
     groups = (
         await db.execute(
             select(file_name, Entity.schema_id, func.count(Entity.id))
-            .where(Entity.tenant_id == tenant_uuid, Entity.is_current.is_(True))
+            .where(Entity.tenant_id == tenant_uuid, Entity.is_current.is_(True), *in_scope)
             .group_by(file_name, Entity.schema_id)
             .limit(MAX_FILES)
         )
@@ -157,6 +164,7 @@ async def _spreadsheets(db: AsyncSession, tenant_id: str, arabic: bool) -> list[
                     Entity.schema_id == schema_id,
                     Entity.is_current.is_(True),
                     file_name == name,
+                    *in_scope,
                 )
                 .order_by(Entity.created_at.asc())
                 .limit(SAMPLE_ROWS)
@@ -184,12 +192,18 @@ async def _spreadsheets(db: AsyncSession, tenant_id: str, arabic: bool) -> list[
 
 
 async def summarize_documents(
-    db: AsyncSession, tenant_id: str, *, arabic: bool, llm: BaseLLMProvider | None = None
+    db: AsyncSession,
+    tenant_id: str,
+    *,
+    arabic: bool,
+    llm: BaseLLMProvider | None = None,
+    file_ids: list[uuid.UUID] | None = None,
+    job_ids: list[uuid.UUID] | None = None,
 ) -> SummaryAnswer | None:
-    """Summaries of every published document and imported spreadsheet, or None when there are none."""
+    """Summaries of every published document and imported spreadsheet (or those in scope), or None."""
     provider = llm or get_llm_provider()
-    docs = await _document_files(db, tenant_id)
-    sheets = await _spreadsheets(db, tenant_id, arabic)
+    docs = await _document_files(db, tenant_id, file_ids)
+    sheets = await _spreadsheets(db, tenant_id, arabic, job_ids)
     if not docs and not sheets:
         return None
 
