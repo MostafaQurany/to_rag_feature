@@ -14,7 +14,7 @@ from src.core.database import get_db_session
 from src.core.security import TokenData, get_current_user, require_roles
 from src.knowledge.chunker import chunker
 from src.knowledge.embeddings import EmbeddingDimensionError
-from src.knowledge.entity_lookup import lookup_entities
+from src.knowledge.entity_lookup import identifiers_in, lookup_entities
 from src.knowledge.hybrid_retriever import retriever
 from src.knowledge.indexing import insert_chunks
 from src.knowledge.scope import ScopeRequest, resolve_scope
@@ -135,6 +135,21 @@ async def query_knowledge_base(
                     is_grounded=True,
                     method="document_summary",
                     note=summary.note,
+                )
+            )
+    # "show contract LN-00000007": an identifier and no count/total wording is a direct lookup (milliseconds);
+    # asking the query planner first costs a model call for nothing
+    if identifiers_in(req.query) and not looks_analytical(req.query):
+        early = await lookup_entities(db, current_user.tenant_id, req.query, arabic=arabic, job_ids=jobs)
+        if early is not None:
+            return scoped(
+                CitedAnswer(
+                    query=req.query,
+                    answer=early.answer,
+                    citations=early.citations,
+                    is_grounded=True,
+                    method="entity_lookup",
+                    note=early.note,
                 )
             )
     exact = await try_structured_answer(db, current_user.tenant_id, req.query, job_ids=jobs)

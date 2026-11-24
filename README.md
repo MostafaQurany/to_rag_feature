@@ -171,11 +171,32 @@ Measured on a developer laptop (Docker Postgres, one Celery worker, `scripts/ben
 | Rollback of 70,000 entities | 2.3 s |
 | Identifier lookup (`CUST-001`) over 70,000 records | 0.44 s |
 
-What is **not** measured: 1,000,000 rows (these figures are 100k, and run time was found to depend on
-indexes and query plans as much as on volume, so do not extrapolate blindly), worker memory at 1M, and
-imports on separate database hardware. Re-run `python scripts/bench_import_scale.py 1000000` (needs the
-`dev` extra for `xlsxwriter`) on your own machine before promising a figure. An `.xlsx` sheet cannot exceed
-1,048,576 rows, so larger files need CSV input, which is not implemented yet.
+At scale (same laptop, same 30% invalid rows; `--format csv` for the CSV run, `--worker-pid` for memory):
+
+| | 1,000,000 rows (.xlsx, 26 MB) | 3,000,000 rows (.csv, 171 MB) |
+|---|---|---|
+| Analysis (tables, types, preview) | 5.5 s | 21 s |
+| Import to staging | 329 s (3,040 rows/s) | 1,050 s (2,858 rows/s) |
+| Worker peak memory (import / commit) | 178 MB / 168 MB | 178 MB / 168 MB |
+| Summary / first page / deep page | 0.6 s / 0.15 s / 0.10 s | 1.6 s / 0.44 s / 0.24 s |
+| Exclude all blocking rows | 65 s (300,000) | 280 s (900,000) |
+| Approve and commit | 172 s (700,000 rows) | 949 s (2,100,000 rows) |
+| Rollback | 23 s | 71 s |
+
+Memory stays flat with size. Parsing is no longer the limit (the streaming xlsx reader runs at ~12-14k rows/s,
+2.4x openpyxl, and falls back to openpyxl for anything it does not support); validation and inserts are.
+Excluding hundreds of thousands of rows one audit row each is the slowest step at 3M and is the next thing
+to optimise. Measure on your own hardware before promising a figure.
+
+Lessons from these runs, now built in:
+- Bulk loads and rollbacks leave millions of dead rows. `init_db` sets aggressive autovacuum on the big
+  tables; after a very large rollback you can also run `VACUUM (ANALYZE) entities, staging_records`.
+- Docker's default `/dev/shm` (64 MB) breaks parallel queries and VACUUM on million-row tables:
+  `docker/docker-compose.yml` sets `shm_size: 1g` (recreate the container to apply).
+- Do not run `init_db` while an import or rollback is running: its `ALTER TABLE` waits for their locks and
+  every other query queues behind it.
+- An `.xlsx` sheet stops at 1,048,576 rows; larger tables come as `.csv` / `.tsv` (UTF-8 or Windows-1256,
+  delimiter detected), through the same review, commit and rollback.
 
 Spreadsheet rows of an import larger than `AUTO_INDEX_MAX_ROWS` (default 5,000) are not embedded for
 semantic search (hours of model time). They stay answerable by exact SQL (counts, sums, filters) and by
@@ -183,6 +204,34 @@ identifier lookup. Other settings: `MAX_UPLOAD_MB` (1024), `MAX_UNCOMPRESSED_MB`
 `INLINE_COMMIT_MAX_ROWS` (20,000), `TASK_TIME_LIMIT_SECONDS` (6 h). After pulling, run
 `python -m src.storage.init_db` once (new columns and indexes), and restart the API **and the Celery
 worker**: the import and the large commit run in the worker, which keeps old code until restarted.
+
+## Finance pack (lending, collections, cheques)
+
+`POST /api/v1/schemas/packs/finance` adds FinCustomer, FinContract, FinGuarantor, FinInstallment,
+FinPayment and FinCheque, linked by references, with an Arabic/English header dictionary. Values are
+checked and normalised by code (`semantic_type`): Egyptian national ID (birth date, governorate), mobile
+(+20 / 0020 forms), cheque and contract statuses, payment methods and currencies in their many spellings;
+an unknown spelling is flagged, never guessed. Identity is protected: a customer ID that already belongs to
+a different national ID is blocked (`IDENTITY_CONFLICT`) until the reviewer gives the row a new ID, excludes
+it, or an admin accepts the replacement with a reason; the same person under two IDs is a warning; an ID
+written differently (`CUST001` for `CUST-001`) is linked to the one stored ID it can only mean, with a warning.
+Money checks run at import (payment before the contract, overpaid contract, cheque amount vs installment,
+cheque after the contract end, status going backwards) as warnings for the reviewer.
+
+`GET /api/v1/finance/customers/{id}?as_of=YYYY-MM-DD` returns the customer record (contracts with due,
+paid, overdue, outstanding and days past due, cheques, guarantors and what else they guarantee; national
+ID and mobile masked for non-admins, every view logged). `GET /api/v1/finance/aging?as_of=` returns
+0-30 / 31-60 / 61-90 / 90+ buckets and PAR30. All figures are SQL over approved records.
+`scripts/make_finance_pack.py` builds a sample company with its expected answers;
+`tests/integration/test_finance_scenarios.py` imports it through the API and checks every number.
+
+## Choosing which data a question uses
+
+The Knowledge page has a scope picker (files and workbook batches, searched and paged on the server). A
+question can also name a file ("in loans_march.xlsx, ..."). Exact SQL, identifier lookup, summaries and
+retrieval all respect the scope, and the answer states it. A total over several files without a scope adds
+a per-file breakdown. Questions may use the original column headers ("المبلغ"), group by a field or a month
+("per customer", "monthly"), ask for the top N, or count distinct values.
 
 ## Sharing a demo through ngrok (one public URL)
 

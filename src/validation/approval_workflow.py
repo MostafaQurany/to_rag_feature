@@ -623,18 +623,15 @@ class ApprovalWorkflowService:
             return await self._rollback_by_id_lists(db, tenant_uuid, job, commit_info)
 
         params = {"t": tenant_uuid, "j": job.id}
-        # A later import that built on these entities must be rolled back first
+        # A later import that built on these entities must be rolled back first. A later import that
+        # updated (superseded) or retired a record this job created left it non-current, so one probe on the
+        # job's own rows answers it. (The earlier self-join on key + version depended on fresh statistics:
+        # with stale ones the planner chose a nested loop over the whole table, 36 minutes at 300k rows.)
         newer = (
             await db.execute(
                 text(
-                    """
-                    SELECT count(*) FROM entities e
-                    WHERE e.tenant_id = :t AND e.import_job_id = :j AND e.external_key IS NOT NULL
-                      AND EXISTS (
-                          SELECT 1 FROM entities n
-                          WHERE n.tenant_id = e.tenant_id AND n.schema_id = e.schema_id
-                            AND n.external_key = e.external_key AND n.version > e.version)
-                    """
+                    "SELECT EXISTS (SELECT 1 FROM entities WHERE tenant_id = :t AND import_job_id = :j "
+                    "AND NOT is_current)"
                 ),
                 params,
             )

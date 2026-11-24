@@ -105,6 +105,16 @@ async def init_database() -> None:
             "WHERE import_job_id IS NULL AND provenance_summary->>'import_job_id' IS NOT NULL;",
         ):
             await conn.execute(text(ddl))
+        # Imports, commits and rollbacks insert and delete millions of rows at a time. With the default
+        # thresholds (20% of the table) autovacuum falls far behind, the heap bloats and index lookups such
+        # as a rollback's "rows of this job" turn into minutes of random reads (measured: 5+ min at 2.8M
+        # deleted rows). Vacuum and analyze these tables after ~1-2% churn instead.
+        for table in ("entities", "staging_records", "entity_corrections", "document_chunks"):
+            await conn.execute(text(
+                f"ALTER TABLE {table} SET (autovacuum_vacuum_scale_factor = 0.02, "
+                "autovacuum_analyze_scale_factor = 0.01, autovacuum_vacuum_insert_scale_factor = 0.02, "
+                "autovacuum_vacuum_cost_limit = 2000)"
+            ))
         await conn.execute(text(
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_entity_key_version "
             "ON entities (tenant_id, schema_id, external_key, version) "
