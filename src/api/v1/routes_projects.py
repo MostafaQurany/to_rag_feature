@@ -291,6 +291,23 @@ class JobAnalysis(BaseModel):
     formulas: list[dict[str, Any]] = []  # {cell, expression, cached_value}; never evaluated
     preset_table_id: str | None = None  # this import was split from a workbook for one table
     batch_id: str | None = None
+    split_table_ids: list[str] = []  # tables of this workbook that already have their own import
+
+
+async def _split_table_ids(db: AsyncSession, job: ImportJob) -> set[str]:
+    batch_id = (job.config or {}).get("batch_id")
+    if not batch_id:
+        return set()
+    configs = (
+        await db.execute(
+            select(ImportJob.config).where(
+                ImportJob.tenant_id == job.tenant_id,
+                ImportJob.id != job.id,
+                ImportJob.config["batch_id"].astext == str(batch_id),
+            )
+        )
+    ).scalars()
+    return {str(((c or {}).get("region") or {}).get("table_id")) for c in configs if (c or {}).get("region")}
 
 
 def _col_name(index: int) -> str:
@@ -359,6 +376,7 @@ async def analyze_job_file(
         sheets=sheets,
         preset_table_id=preset,
         batch_id=(job.config or {}).get("batch_id"),
+        split_table_ids=sorted(await _split_table_ids(db, job)),
     )
 
 
@@ -399,7 +417,11 @@ async def split_tables(
     for t in doc.tables:
         per_sheet[t.sheet_name or ""] = per_sheet.get(t.sheet_name or "", 0) + 1
     created: list[dict[str, str]] = []
+    already = await _split_table_ids(db, job)  # clicking twice must not import a table twice
+    own = ((job.config or {}).get("region") or {}).get("table_id")
     for table_id in dict.fromkeys(req.table_ids):
+        if table_id in already or table_id == own:
+            continue
         t = by_id[table_id]
         label = _table_label(t.region, t.sheet_name or "", per_sheet[t.sheet_name or ""] > 1)
         new_job = ImportJob(

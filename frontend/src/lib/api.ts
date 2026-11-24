@@ -250,6 +250,7 @@ export interface JobAnalysis {
   formulas: FormulaCell[];
   preset_table_id: string | null;
   batch_id: string | null;
+  split_table_ids: string[];
 }
 
 export const analyzeJob = (id: string) => apiFetch<JobAnalysis>(`/projects/jobs/${id}/analysis`);

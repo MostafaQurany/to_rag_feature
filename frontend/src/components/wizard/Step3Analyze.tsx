@@ -31,14 +31,17 @@ export default function Step3Analyze({
 }) {
   const tables = analysis.sheets.filter((s) => s.kind !== 'ignored' || s.headers.length);
   const sheet = tables.find((s) => s.table_id === tableId) ?? tables[0];
+  const splitIds = useMemo(() => new Set(analysis.split_table_ids ?? []), [analysis]);
   const others = useMemo(
-    () => tables.filter((t) => t.table_id !== sheet?.table_id && t.kind === 'records'),
-    [tables, sheet],
+    () =>
+      tables.filter((t) => t.table_id !== sheet?.table_id && t.kind === 'records' && !splitIds.has(t.table_id)),
+    [tables, sheet, splitIds],
   );
   const [picked, setPicked] = useState<Set<string>>(
     () => new Set(others.filter((t) => t.selected).map((t) => t.table_id)),
   );
   const isSplit = analysis.preset_table_id !== null;
+  const toSplit = [...picked].filter((id) => others.some((o) => o.table_id === id));
 
   if (!sheet) return <p className="text-sm text-gray-500">The file contains no tables.</p>;
 
@@ -57,7 +60,7 @@ export default function Step3Analyze({
                     type="radio"
                     name="table"
                     checked={active}
-                    disabled={disabled || isSplit || t.kind !== 'records'}
+                    disabled={disabled || isSplit || t.kind !== 'records' || splitIds.has(t.table_id)}
                     onChange={() => onTableChange(t.table_id)}
                   />
                   {t.label || t.sheet_name}
@@ -67,7 +70,12 @@ export default function Step3Analyze({
                 <span className="text-gray-500">
                   {t.headers.length} columns, {t.total_rows.toLocaleString()} data rows
                 </span>
-                {!active && t.kind === 'records' && !isSplit && (
+                {splitIds.has(t.table_id) && (
+                  <span className="ms-auto px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800">
+                    has its own import
+                  </span>
+                )}
+                {!active && t.kind === 'records' && !isSplit && !splitIds.has(t.table_id) && (
                   <label className="ms-auto flex items-center gap-1 text-gray-600">
                     <input
                       type="checkbox"
@@ -102,11 +110,11 @@ export default function Step3Analyze({
         <div className="flex flex-wrap items-center gap-3 text-xs">
           <button
             type="button"
-            disabled={disabled || picked.size === 0}
-            onClick={() => onSplit([...picked].filter((id) => others.some((o) => o.table_id === id)))}
+            disabled={disabled || toSplit.length === 0}
+            onClick={() => onSplit(toSplit)}
             className="px-3 py-1.5 rounded-lg border border-blue-600 text-blue-700 disabled:opacity-40"
           >
-            Import {picked.size} other table{picked.size === 1 ? '' : 's'} as separate imports
+            Import {toSplit.length} other table{toSplit.length === 1 ? '' : 's'} as separate imports
           </button>
           <span className="text-gray-500">This import continues with the selected table.</span>
         </div>

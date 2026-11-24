@@ -75,6 +75,12 @@ async def test_workbook_tables_split_and_import() -> None:
         )
         assert split.status_code == 200, split.text
         (child,) = split.json()["jobs"]
+        again = await client.post(
+            f"/api/v1/projects/jobs/{job['id']}/split-tables", json={"table_ids": [cheques["table_id"]]}, headers=h
+        )
+        assert again.json()["jobs"] == []  # a second click does not import the table twice
+        parent = (await client.get(f"/api/v1/projects/jobs/{job['id']}/analysis", headers=h)).json()
+        assert parent["split_table_ids"] == [cheques["table_id"]]
         child_analysis = (await client.get(f"/api/v1/projects/jobs/{child['id']}/analysis", headers=h)).json()
         assert child_analysis["preset_table_id"] == cheques["table_id"]
         assert child_analysis["batch_id"] == split.json()["batch_id"]
