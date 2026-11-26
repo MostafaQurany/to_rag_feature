@@ -15,6 +15,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
+import httpx
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import BigInteger, Boolean, Date, Numeric, and_, cast, func, select
 from sqlalchemy.exc import DBAPIError
@@ -660,7 +661,10 @@ async def try_structured_answer(
     catalog = await load_catalog(db, tenant_id)
     if not catalog or not (looks_analytical(question) or mentions_catalog(question, catalog)):
         return None
-    spec = await plan_query(question, catalog, llm)
+    try:
+        spec = await plan_query(question, catalog, llm)
+    except (RuntimeError, httpx.HTTPError):
+        return None  # planner model busy / unreachable: the question goes on to lookup and search
     if spec is None:
         return None
     try:

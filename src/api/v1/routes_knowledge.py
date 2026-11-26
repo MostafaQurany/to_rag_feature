@@ -3,6 +3,7 @@
 import uuid
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy import case, delete, func, select, update
@@ -190,7 +191,18 @@ async def query_knowledge_base(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"Search backend unavailable: {exc}",
         ) from exc
-    answer = await synthesizer.answer_question(query=req.query, context_chunks=chunks)
+    try:
+        answer = await synthesizer.answer_question(query=req.query, context_chunks=chunks)
+    except (RuntimeError, httpx.HTTPError) as exc:
+        # the language model is busy, out of quota or unreachable: say so instead of failing with a 500
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "نموذج اللغة غير متاح الآن (ضغط أو انتهاء الحصة). حاول مرة أخرى بعد قليل."
+                if arabic
+                else "The language model is unavailable right now (busy or out of quota). Try again shortly."
+            ),
+        ) from exc
     # Only warn when the question needs the whole table (counts, "all rows", ...) and exact SQL declined:
     # a plain lookup of one record is fully answered by its top matches and needs no caveat.
     if answer.is_grounded and looks_analytical(req.query) and any("sheet" in c.provenance for c in chunks):

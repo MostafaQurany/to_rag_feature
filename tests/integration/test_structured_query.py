@@ -252,3 +252,41 @@ async def test_original_headers_become_field_labels() -> None:
     assert cat["Txn"]["labels"]["amount"] == ["المبلغ"]
     assert "amount (NUMERIC; headers: المبلغ)" in _catalog_text(cat)
     assert mentions_catalog("ايه المبلغ بتاع C-1", cat)
+
+
+class _Down(MockLLMProvider):
+    async def generate(self, *args: Any, **kwargs: Any) -> Any:
+        from src.core.gemini_client import GeminiTransientError
+
+        raise GeminiTransientError(503, "high demand", None)
+
+
+@pytest.mark.asyncio
+async def test_model_down_planner_falls_back_and_answer_is_503(monkeypatch: pytest.MonkeyPatch) -> None:
+    tenant_id, _ = await _tenant_with_txns()
+    async with tenant_context(tenant_id) as db:
+        assert await try_structured_answer(db, tenant_id, "total amount per customer", llm=_Down()) is None
+
+    from src.knowledge import structured_query, synthesis
+
+    monkeypatch.setattr(structured_query, "get_llm_provider", lambda: _Down())
+
+    async def down(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("Gemini error 503: high demand")
+
+    monkeypatch.setattr(synthesis.synthesizer, "answer_question", down)
+    slug = f"dn-{uuid.uuid4().hex[:8]}"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        auth = (
+            await client.post(
+                "/api/v1/auth/register-tenant",
+                json={"company_name": slug, "slug": slug, "admin_name": "A",
+                      "admin_email": f"a@{slug}.com", "admin_password": "SecurePassword123!"},
+            )
+        ).json()
+        res = await client.post(
+            "/api/v1/knowledge/query",
+            json={"query": "ما هي سياسة السداد المبكر؟"},
+            headers={"Authorization": f"Bearer {auth['access_token']}"},
+        )
+    assert res.status_code == 503 and "غير متاح" in res.json()["detail"]
