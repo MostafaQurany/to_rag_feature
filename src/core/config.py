@@ -71,6 +71,8 @@ class Settings(BaseSettings):
     gemini_read_timeout_s: float = Field(default=60.0, alias="GEMINI_READ_TIMEOUT_S")
     gemini_max_attempts: int = Field(default=4, alias="GEMINI_MAX_ATTEMPTS")
     gemini_embed_batch: int = Field(default=100, alias="GEMINI_EMBED_BATCH")  # API limit per request
+    # tried in order when LLM_MODEL stays overloaded (503) or out of quota (429) after its retries
+    gemini_fallback_models: str = Field(default="", alias="GEMINI_FALLBACK_MODELS")
     ocr_engine: str = Field(default="easyocr", alias="OCR_ENGINE")  # easyocr | rapidocr
     ocr_languages: str = Field(default="ar,en", alias="OCR_LANGUAGES")
     docling_images_scale: float = Field(default=3.0, alias="DOCLING_IMAGES_SCALE")  # OCR render scale

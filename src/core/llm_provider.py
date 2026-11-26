@@ -1,14 +1,17 @@
 """Pluggable model provider: Ollama (local GPU), Google Gemini (API, no GPU needed), and Mock."""
 
 import json
+import logging
 from abc import ABC, abstractmethod
 from typing import Any
 
 from pydantic import BaseModel
 
 from src.core.config import settings
-from src.core.gemini_client import GeminiError, gemini_call
+from src.core.gemini_client import GeminiError, GeminiTransientError, gemini_call
 from src.core.ollama_client import ollama_post, unload_model
+
+logger = logging.getLogger(__name__)
 
 
 class LLMResponse(BaseModel):
@@ -86,8 +89,11 @@ class GeminiProvider(BaseLLMProvider):
     either way. A reply blocked by safety filters comes back empty, which callers treat as "no answer".
     """
 
-    def __init__(self, model: str | None = None):
+    def __init__(self, model: str | None = None, fallbacks: list[str] | None = None):
         self.model = model or settings.llm_model
+        if fallbacks is None:
+            fallbacks = [m.strip() for m in settings.gemini_fallback_models.split(",") if m.strip()]
+        self.fallbacks = [m for m in fallbacks if m != self.model]
 
     async def generate(
         self,
@@ -95,6 +101,25 @@ class GeminiProvider(BaseLLMProvider):
         system_prompt: str | None = None,
         json_schema: dict[str, Any] | None = None,
         temperature: float = 0.0,
+    ) -> LLMResponse:
+        """The primary model; when it stays overloaded or out of quota, the next fallback model."""
+        models = [self.model, *self.fallbacks]
+        for i, model in enumerate(models):
+            try:
+                return await self._generate(model, prompt, system_prompt, json_schema, temperature)
+            except GeminiTransientError:
+                if i == len(models) - 1:
+                    raise
+                logger.warning("Gemini model %s unavailable after retries; trying %s", model, models[i + 1])
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    async def _generate(
+        self,
+        model: str,
+        prompt: str,
+        system_prompt: str | None,
+        json_schema: dict[str, Any] | None,
+        temperature: float,
     ) -> LLMResponse:
         config: dict[str, Any] = {"temperature": temperature}
         if json_schema:
@@ -106,7 +131,7 @@ class GeminiProvider(BaseLLMProvider):
         }
         if system_prompt:
             body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
-        path = f"models/{self.model}:generateContent"
+        path = f"models/{model}:generateContent"
         try:
             data = await gemini_call("POST", path, body)
         except GeminiError as exc:
@@ -127,7 +152,7 @@ class GeminiProvider(BaseLLMProvider):
             content=content,
             prompt_tokens=int(usage.get("promptTokenCount", 0)),
             completion_tokens=int(usage.get("candidatesTokenCount", 0)),
-            model=self.model,
+            model=model,
         )
 
 

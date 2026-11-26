@@ -51,7 +51,7 @@ def _reply(text: str, **extra: Any) -> httpx.Response:
 async def test_generate_text_and_json_schema(fake: Any) -> None:
     seen = fake(lambda req: _reply('{"ok": true}'))
     schema = {"type": "object", "properties": {"ok": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}}}
-    out = await GeminiProvider(model="gemini-x").generate("question", system_prompt="be exact", json_schema=schema)
+    out = await GeminiProvider(model="gemini-x", fallbacks=[]).generate("question", system_prompt="be exact", json_schema=schema)
     assert out.content == '{"ok": true}' and (out.prompt_tokens, out.completion_tokens) == (11, 7)
     (req,) = seen
     assert req.url.path.endswith("/models/gemini-x:generateContent")
@@ -90,6 +90,23 @@ async def test_rate_limit_is_retried_and_bad_request_is_not(fake: Any) -> None:
     with pytest.raises(GeminiError) as err:
         await GeminiProvider(model="m").generate("q")
     assert len(seen) == 1 and "bad model" in str(err.value) and KEY not in str(err.value)
+
+
+@pytest.mark.asyncio
+async def test_overloaded_model_falls_back_to_the_next(fake: Any) -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "/models/busy:" in req.url.path:
+            return httpx.Response(503, json={"error": {"message": "high demand"}})
+        return _reply("from backup")
+
+    seen = fake(handler)
+    out = await GeminiProvider(model="busy", fallbacks=["backup"]).generate("q")
+    assert out.content == "from backup" and out.model == "backup"
+    assert [r.url.path.rsplit("/", 1)[1] for r in seen] == ["busy:generateContent"] * 3 + ["backup:generateContent"]
+
+    fake(lambda req: httpx.Response(503, json={"error": {"message": "high demand"}}))
+    with pytest.raises(gemini_client.GeminiTransientError):
+        await GeminiProvider(model="busy", fallbacks=["also-busy"]).generate("q")
 
 
 @pytest.mark.asyncio

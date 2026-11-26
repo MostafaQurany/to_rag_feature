@@ -246,8 +246,8 @@ the app is unchanged (all model calls go through one provider interface).
 3. Build the frontend with `API_PROXY_TARGET` pointing at the API (see the ngrok section) behind your
    web server / TLS.
 
-Models: `LLM_MODEL=gemini-2.5-flash` (answers, mapping, rule suggestions, summaries) and
-`EMBEDDING_MODEL=gemini-embedding-001` with `EMBEDDING_DIMENSION=1024` (search vectors fit the existing
+Models: `LLM_MODEL=gemini-3.5-flash` (answers, mapping, rule suggestions, summaries) and
+`EMBEDDING_MODEL=gemini-embedding-2` with `EMBEDDING_DIMENSION=1024` (search vectors fit the existing
 column, no migration). Any current Gemini model name works. Rate limits and server errors are retried with
 backoff; the key is sent only in a request header.
 

@@ -74,6 +74,7 @@ services:
       EMBEDDING_DIMENSION: ${EMBEDDING_DIMENSION:-1024}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_FALLBACK_MODELS: ${GEMINI_FALLBACK_MODELS:-}
       AUTO_INDEX_MAX_ROWS: ${AUTO_INDEX_MAX_ROWS:-5000}
     extra_hosts:
       - "host.docker.internal:host-gateway"
