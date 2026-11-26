@@ -21,6 +21,7 @@ from src.api.v1.routes_settings import router as settings_router
 from src.api.v1.routes_staging import router as staging_router
 from src.core.config import settings
 from src.core.database import async_session_factory
+from src.core.gemini_client import gemini_reachable
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +130,10 @@ async def readiness_check() -> JSONResponse:
     optional: dict[str, str] = {}
     if "ollama" in (settings.llm_provider, settings.embedding_provider):
         optional["ollama"] = "ok" if await _check_ollama() else "unreachable"
+    if "gemini" in (settings.llm_provider, settings.embedding_provider):
+        model = settings.llm_model if settings.llm_provider == "gemini" else settings.embedding_model
+        reachable = await gemini_reachable(model)
+        optional["gemini"] = "no key" if reachable is None else ("ok" if reachable else "unreachable")
     body = {
         "status": "ready" if ready else "degraded",
         "checks": {k: ("ok" if v else "failed") for k, v in checks.items()},

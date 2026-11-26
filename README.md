@@ -233,6 +233,33 @@ retrieval all respect the scope, and the answer states it. A total over several 
 a per-file breakdown. Questions may use the original column headers ("المبلغ"), group by a field or a month
 ("per customer", "monthly"), ask for the top N, or count distinct values.
 
+## Running on a server with the Gemini API (no GPU)
+
+Locally the models run in Ollama. On a server without a GPU, use Google's Gemini API instead; the rest of
+the app is unchanged (all model calls go through one provider interface).
+
+1. Copy `docker/.env.server.example` to `docker/.env` and fill it in: `GEMINI_API_KEY` (from Google AI
+   Studio), `JWT_SECRET_KEY`, `CORS_ORIGINS` (the public UI address) and new passwords. The file is
+   git-ignored; never commit it.
+2. From `docker/`: `docker compose --profile app up -d --build`. The API runs `init_db` on start;
+   `GET /readyz` shows `"gemini": "ok"` when the key and model work.
+3. Build the frontend with `API_PROXY_TARGET` pointing at the API (see the ngrok section) behind your
+   web server / TLS.
+
+Models: `LLM_MODEL=gemini-2.5-flash` (answers, mapping, rule suggestions, summaries) and
+`EMBEDDING_MODEL=gemini-embedding-001` with `EMBEDDING_DIMENSION=1024` (search vectors fit the existing
+column, no migration). Any current Gemini model name works. Rate limits and server errors are retried with
+backoff; the key is sent only in a request header.
+
+Switching an existing database from Ollama to Gemini: search reads only chunks embedded by the active
+model, so run `python scripts/reindex_all.py` once (keeps text, sources and publish state; `--dry-run`
+counts first). A fresh server needs nothing.
+
+Privacy: with Gemini, questions, sample cell values (for column mapping), document excerpts (summaries,
+rule suggestions) and the text of indexed documents are sent to Google. Exact numbers, money checks and the
+customer record are computed in PostgreSQL and do not send those values. Keep `LLM_PROVIDER=ollama` and
+`EMBEDDING_PROVIDER=ollama` if nothing may leave the server.
+
 ## Sharing a demo through ngrok (one public URL)
 
 The browser must reach the UI and the API on the same origin, so the production build proxies `/api/v1/*` to the backend:

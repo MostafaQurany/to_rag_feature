@@ -63,6 +63,14 @@ class Settings(BaseSettings):
     llm_model: str = Field(default="qwen2.5:3b", alias="LLM_MODEL")
     ollama_base_url: str = Field(default="http://127.0.0.1:11434", alias="OLLAMA_BASE_URL")
     openai_api_key: str | None = Field(default=None, alias="OPENAI_API_KEY")
+    # Google Gemini API (LLM_PROVIDER=gemini and/or EMBEDDING_PROVIDER=gemini): no GPU needed on the server
+    gemini_api_key: str | None = Field(default=None, alias="GEMINI_API_KEY")
+    gemini_base_url: str = Field(
+        default="https://generativelanguage.googleapis.com/v1beta", alias="GEMINI_BASE_URL"
+    )
+    gemini_read_timeout_s: float = Field(default=60.0, alias="GEMINI_READ_TIMEOUT_S")
+    gemini_max_attempts: int = Field(default=4, alias="GEMINI_MAX_ATTEMPTS")
+    gemini_embed_batch: int = Field(default=100, alias="GEMINI_EMBED_BATCH")  # API limit per request
     ocr_engine: str = Field(default="easyocr", alias="OCR_ENGINE")  # easyocr | rapidocr
     ocr_languages: str = Field(default="ar,en", alias="OCR_LANGUAGES")
     docling_images_scale: float = Field(default=3.0, alias="DOCLING_IMAGES_SCALE")  # OCR render scale
@@ -101,6 +109,8 @@ class Settings(BaseSettings):
             problems.append("DATABASE_URL must use the non-superuser app role, not 'postgres'")
         if self.embedding_provider == "mock":
             problems.append("EMBEDDING_PROVIDER=mock is not allowed outside development/test")
+        if "gemini" in (self.llm_provider, self.embedding_provider) and not self.gemini_api_key:
+            problems.append("GEMINI_API_KEY must be set when LLM_PROVIDER or EMBEDDING_PROVIDER is gemini")
         if "*" in self.cors_origin_list:
             problems.append("CORS_ORIGINS must list explicit origins, not '*'")
         if problems:

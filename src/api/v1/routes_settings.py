@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.api.v1.utils import parse_uuid
 from src.core.config import settings
 from src.core.database import get_db_session
+from src.core.gemini_client import gemini_reachable
 from src.core.security import TokenData, require_roles
 from src.integrations.dispatcher import SUPPORTED_EVENTS, validate_webhook_url
 from src.storage.models import WebhookDelivery, WebhookSubscription
@@ -36,7 +37,7 @@ class SystemStatus(BaseModel):
 
 @router.get("/system", response_model=SystemStatus)
 async def system_status(current_user: TokenData = Depends(ADMIN)) -> Any:
-    """Non-secret runtime configuration and local-model reachability."""
+    """Non-secret runtime configuration and model reachability (Ollama or Gemini; the key is never shown)."""
     reachable: bool | None = None
     if settings.llm_provider == "ollama":
         try:
@@ -44,6 +45,8 @@ async def system_status(current_user: TokenData = Depends(ADMIN)) -> Any:
                 reachable = (await client.get(f"{settings.ollama_base_url}/api/tags")).status_code == 200
         except httpx.HTTPError:
             reachable = False
+    elif settings.llm_provider == "gemini":
+        reachable = bool(await gemini_reachable(settings.llm_model))  # no key counts as unreachable
     return SystemStatus(
         app_env=settings.app_env,
         storage_backend=settings.storage_backend,

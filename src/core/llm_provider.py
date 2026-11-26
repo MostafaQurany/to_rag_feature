@@ -1,11 +1,13 @@
-"""Pluggable Model Provider interface supporting Ollama (local), OpenAI (cloud), and Mock."""
+"""Pluggable model provider: Ollama (local GPU), Google Gemini (API, no GPU needed), and Mock."""
 
+import json
 from abc import ABC, abstractmethod
 from typing import Any
 
 from pydantic import BaseModel
 
 from src.core.config import settings
+from src.core.gemini_client import GeminiError, gemini_call
 from src.core.ollama_client import ollama_post, unload_model
 
 
@@ -76,6 +78,59 @@ class OllamaProvider(BaseLLMProvider):
         )
 
 
+class GeminiProvider(BaseLLMProvider):
+    """Google Gemini (``models/{model}:generateContent``): the same contract as the local model.
+
+    With a JSON schema the reply is constrained to JSON (``responseJsonSchema``); a model that refuses the
+    schema is asked again with JSON output only and the schema in the prompt. Callers validate the reply
+    either way. A reply blocked by safety filters comes back empty, which callers treat as "no answer".
+    """
+
+    def __init__(self, model: str | None = None):
+        self.model = model or settings.llm_model
+
+    async def generate(
+        self,
+        prompt: str,
+        system_prompt: str | None = None,
+        json_schema: dict[str, Any] | None = None,
+        temperature: float = 0.0,
+    ) -> LLMResponse:
+        config: dict[str, Any] = {"temperature": temperature}
+        if json_schema:
+            config["responseMimeType"] = "application/json"
+            config["responseJsonSchema"] = json_schema
+        body: dict[str, Any] = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": config,
+        }
+        if system_prompt:
+            body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+        path = f"models/{self.model}:generateContent"
+        try:
+            data = await gemini_call("POST", path, body)
+        except GeminiError as exc:
+            if not json_schema or exc.status != 400:
+                raise
+            # schema features this model does not accept: JSON mode, schema described in the prompt
+            config.pop("responseJsonSchema", None)
+            body["contents"][0]["parts"][0]["text"] = (
+                f"{prompt}\n\nReply with only a JSON object that matches this JSON schema:\n{json.dumps(json_schema)}"
+            )
+            data = await gemini_call("POST", path, body)
+
+        candidates = data.get("candidates") or []
+        parts = (candidates[0].get("content") or {}).get("parts") or [] if candidates else []
+        content = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+        usage = data.get("usageMetadata") or {}
+        return LLMResponse(
+            content=content,
+            prompt_tokens=int(usage.get("promptTokenCount", 0)),
+            completion_tokens=int(usage.get("candidatesTokenCount", 0)),
+            model=self.model,
+        )
+
+
 class MockLLMProvider(BaseLLMProvider):
     def __init__(self, canned_response: str | None = None):
         self.canned_response = canned_response or "{}"
@@ -98,4 +153,6 @@ class MockLLMProvider(BaseLLMProvider):
 def get_llm_provider() -> BaseLLMProvider:
     if settings.llm_provider == "ollama":
         return OllamaProvider()
+    if settings.llm_provider == "gemini":
+        return GeminiProvider()
     return MockLLMProvider()

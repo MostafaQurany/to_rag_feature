@@ -6,6 +6,7 @@ import re
 from abc import ABC, abstractmethod
 
 from src.core.config import settings
+from src.core.gemini_client import gemini_call
 from src.core.ollama_client import ollama_post, unload_model
 
 _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
@@ -53,6 +54,10 @@ class BaseEmbeddingProvider(ABC):
                     f"Expected {self.dimension}-dim vectors from '{self.model_name}', got {len(vec)}."
                 )
         return vectors
+
+    async def embed_query(self, text: str) -> list[float]:
+        """Vector for a search question (providers that embed questions differently override this)."""
+        return (await self.embed_checked([text]))[0]
 
 
 class MockEmbeddingProvider(BaseEmbeddingProvider):
@@ -119,10 +124,68 @@ class OllamaEmbeddingProvider(BaseEmbeddingProvider):
         return vectors
 
 
+class GeminiEmbeddingProvider(BaseEmbeddingProvider):
+    """Google Gemini embeddings (``batchEmbedContents``), cut to the configured size.
+
+    ``outputDimensionality`` makes the model return EMBEDDING_DIMENSION values (1024 by default), so the
+    existing vector column and indexes are used unchanged. Documents and questions are embedded with
+    their own task types (RETRIEVAL_DOCUMENT / RETRIEVAL_QUERY), which is how the model is meant to be
+    used for search. Cosine distance does not depend on vector length, so no re-normalisation is needed.
+    """
+
+    provider_name = "gemini"
+
+    def __init__(self, model: str | None = None, dimension: int | None = None):
+        self._model = model or settings.embedding_model
+        self._dim = dimension or settings.embedding_dimension
+
+    @property
+    def dimension(self) -> int:
+        return self._dim
+
+    @property
+    def model_name(self) -> str:
+        return self._model
+
+    async def _embed(self, texts: list[str], task: str) -> list[list[float]]:
+        vectors: list[list[float]] = []
+        size = max(1, settings.gemini_embed_batch)
+        for start in range(0, len(texts), size):
+            batch = texts[start : start + size]
+            data = await gemini_call(
+                "POST",
+                f"models/{self._model}:batchEmbedContents",
+                {
+                    "requests": [
+                        {
+                            "model": f"models/{self._model}",
+                            "content": {"parts": [{"text": t}]},
+                            "taskType": task,
+                            "outputDimensionality": self._dim,
+                        }
+                        for t in batch
+                    ]
+                },
+            )
+            vectors.extend([float(x) for x in e.get("values", [])] for e in data.get("embeddings", []))
+        return vectors
+
+    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        return await self._embed(texts, "RETRIEVAL_DOCUMENT")
+
+    async def embed_query(self, text: str) -> list[float]:
+        vectors = await self._embed([text], "RETRIEVAL_QUERY")
+        if len(vectors) != 1 or len(vectors[0]) != self._dim:
+            raise EmbeddingDimensionError(f"Expected one {self._dim}-dim vector from '{self._model}'.")
+        return vectors[0]
+
+
 def get_embedding_provider() -> BaseEmbeddingProvider:
     name = settings.embedding_provider
     if name == "ollama":
         return OllamaEmbeddingProvider()
+    if name == "gemini":
+        return GeminiEmbeddingProvider()
     if name == "mock":
         return MockEmbeddingProvider(dimension=settings.embedding_dimension)
-    raise ValueError(f"Unsupported EMBEDDING_PROVIDER '{name}'. Use 'ollama' or 'mock'.")
+    raise ValueError(f"Unsupported EMBEDDING_PROVIDER '{name}'. Use 'ollama', 'gemini' or 'mock'.")

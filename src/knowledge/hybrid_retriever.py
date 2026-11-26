@@ -63,8 +63,8 @@ class HybridRetriever:
         candidates = max(top_k * 4, 20)
 
         embedder = self.embedder
-        query_vectors = await embedder.embed_checked([query])
-        vec_literal = "[" + ",".join(repr(float(x)) for x in query_vectors[0]) + "]"
+        query_vector = await embedder.embed_query(query)  # question-side task type where the model has one
+        vec_literal = "[" + ",".join(repr(float(x)) for x in query_vector) + "]"
 
         base_params: dict[str, Any] = {
             "tenant_id": tenant_uuid,
