@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.requests import Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy import text
 
@@ -19,6 +20,7 @@ from src.api.v1.routes_projects import router as projects_router
 from src.api.v1.routes_schemas import router as schemas_router
 from src.api.v1.routes_settings import router as settings_router
 from src.api.v1.routes_staging import router as staging_router
+from src.core.api_errors import CodedHTTPException
 from src.core.config import settings
 from src.core.database import async_session_factory
 from src.core.gemini_client import gemini_reachable
@@ -34,11 +36,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Shutdown tasks
 
 
+DOCS_ENABLED = settings.app_env in ("development", "test") or settings.enable_docs
+
 app = FastAPI(
     title="Data Intelligence Platform API",
     version="1.0.0",
     description="Enterprise Document Intelligence & Multi-Tenant Data Onboarding Platform",
     lifespan=lifespan,
+    docs_url="/docs" if DOCS_ENABLED else None,
+    redoc_url="/redoc" if DOCS_ENABLED else None,
+    openapi_url="/openapi.json" if DOCS_ENABLED else None,
 )
 
 app.add_middleware(
@@ -59,10 +66,21 @@ app.include_router(settings_router, prefix="/api/v1")
 app.include_router(finance_router, prefix="/api/v1")
 
 
-@app.get("/", include_in_schema=False)
-async def root_redirect() -> RedirectResponse:
-    """Redirect root access to interactive API documentation."""
-    return RedirectResponse(url="/docs")
+@app.get("/", include_in_schema=False, response_model=None)
+async def root_redirect() -> JSONResponse | RedirectResponse:
+    """Open documentation in development; stay on a safe health response in production."""
+    if DOCS_ENABLED:
+        return RedirectResponse(url="/docs")
+    return JSONResponse({"status": "ok", "docs": "disabled"})
+
+
+@app.exception_handler(CodedHTTPException)
+async def coded_error_handler(_request: Request, exc: CodedHTTPException) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail, "code": exc.code},
+        headers=exc.headers or {},
+    )
 
 
 @app.get("/healthz", tags=["Health"])

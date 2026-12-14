@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.env
+deploy/server/s3.config.json
 .venv/
 env/
 venv/

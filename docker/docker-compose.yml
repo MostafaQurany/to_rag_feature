@@ -11,7 +11,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgrespassword}
       POSTGRES_DB: rag_platform_db
     ports:
-      - "5434:5432"
+      - "127.0.0.1:5434:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./init-db.sql:/docker-entrypoint-initdb.d/init.sql
@@ -26,7 +26,7 @@ services:
     container_name: to_rag_redis
     restart: unless-stopped
     ports:
-      - "6380:6379"
+      - "127.0.0.1:6380:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -41,7 +41,7 @@ services:
     restart: unless-stopped
     command: server -s3 -dir=/data -s3.port=8333
     ports:
-      - "9002:8333"
+      - "127.0.0.1:9002:8333"
     volumes:
       - s3_data:/data
 
@@ -57,6 +57,14 @@ services:
     restart: unless-stopped
     environment: &app_env
       APP_ENV: production
+      ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-false}
+      ENABLE_DOCS: ${ENABLE_DOCS:-false}
+      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
+      LOGIN_RATE_LIMIT: ${LOGIN_RATE_LIMIT:-20}
+      KNOWLEDGE_RATE_LIMIT: ${KNOWLEDGE_RATE_LIMIT:-120}
+      AI_DAILY_QUESTION_LIMIT: ${AI_DAILY_QUESTION_LIMIT:-100}
+      GEMINI_MAX_REQUEST_SECONDS: ${GEMINI_MAX_REQUEST_SECONDS:-45}
+      GEMINI_MODEL_COOLDOWN_S: ${GEMINI_MODEL_COOLDOWN_S:-3600}
       DATABASE_URL: postgresql+asyncpg://app_user:${APP_USER_PASSWORD:-app_secure_password}@postgres:5432/rag_platform_db
       MIGRATION_DATABASE_URL: postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:-postgrespassword}@postgres:5432/rag_platform_db
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set JWT_SECRET_KEY to a long random string}
@@ -80,7 +88,7 @@ services:
       - "host.docker.internal:host-gateway"
     command: ["sh", "-c", "python -m src.storage.init_db && uvicorn src.main:app --host 0.0.0.0 --port 8000"]
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}

@@ -9,11 +9,13 @@ not contain.
 import asyncio
 import re
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.gemini_client import GeminiQuotaError
 from src.core.llm_provider import BaseLLMProvider, get_llm_provider
 from src.storage.models import DocumentChunk, DocumentFile, Entity, SchemaDefinition
 
@@ -199,6 +201,7 @@ async def summarize_documents(
     llm: BaseLLMProvider | None = None,
     file_ids: list[uuid.UUID] | None = None,
     job_ids: list[uuid.UUID] | None = None,
+    before_model_call: Callable[[], Awaitable[None]] | None = None,
 ) -> SummaryAnswer | None:
     """Summaries of every published document and imported spreadsheet (or those in scope), or None."""
     provider = llm or get_llm_provider()
@@ -206,6 +209,8 @@ async def summarize_documents(
     sheets = await _spreadsheets(db, tenant_id, arabic, job_ids)
     if not docs and not sheets:
         return None
+    if docs and before_model_call is not None:
+        await before_model_call()
 
     gate = asyncio.Semaphore(CONCURRENCY)
 
@@ -213,6 +218,8 @@ async def summarize_documents(
         async with gate:
             try:
                 body = await _summarize_document(provider, name, _evenly(text, MAX_CHARS_PER_FILE), arabic)
+            except GeminiQuotaError:
+                raise
             except Exception:  # model slow or down: show the start of the file instead of nothing
                 body = ("بداية النص (تعذّر التلخيص): " if arabic else "Start of the text (summary unavailable): ") + text[:400]
         cite: dict[str, str | int] = {"file_name": name}

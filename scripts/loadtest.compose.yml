@@ -1,0 +1,29 @@
+x-loadtest-env: &loadtest_env
+  APP_ENV: development
+  LLM_PROVIDER: mock
+  EMBEDDING_PROVIDER: mock
+  GEMINI_API_KEY: unused-placeholder
+  ALLOW_REGISTRATION: "true"
+  PDF_PARSER: pypdf
+  LOGIN_RATE_LIMIT: "1000000"
+  LOGIN_IP_RATE_LIMIT: "1000000"
+  KNOWLEDGE_RATE_LIMIT: "1000000"
+  AI_DAILY_QUESTION_LIMIT: "1000000"
+  CORS_ORIGINS: http://127.0.0.1:5180
+  TRUST_PROXY_HEADERS: "false"
+
+services:
+  api:
+    environment:
+      <<: *loadtest_env
+      DB_NULL_POOL: "0"
+    ports: !override
+      - 127.0.0.1:8010:8000
+    volumes:
+      - ${REPO_DIR:?}/src:/app/src:ro
+
+  worker:
+    environment:
+      <<: *loadtest_env
+    volumes:
+      - ${REPO_DIR:?}/src:/app/src:ro

@@ -10,8 +10,11 @@ from sqlalchemy import case, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.v1.utils import parse_uuid
+from src.core.api_errors import CodedHTTPException, error_code_for_model_error
 from src.core.config import settings
 from src.core.database import get_db_session
+from src.core.gemini_client import GeminiQuotaError
+from src.core.rate_limit import request_rate_limiter
 from src.core.security import TokenData, get_current_user, require_roles
 from src.knowledge.chunker import chunker
 from src.knowledge.embeddings import EmbeddingDimensionError
@@ -49,6 +52,47 @@ class IndexResponse(BaseModel):
     status: str
     chunks: int
     published: bool
+
+
+def publication_result(chunks: int) -> IndexResponse:
+    if chunks == 0:
+        raise CodedHTTPException(
+            status.HTTP_409_CONFLICT,
+            "No chunks exist for this file; index the file before publishing.",
+            "search_unavailable",
+        )
+    return IndexResponse(status="published", chunks=chunks, published=True)
+
+
+async def _enforce_knowledge_rate_limit(tenant_id: str) -> None:
+    result = await request_rate_limiter.hit(
+        f"rate:knowledge:{tenant_id}", settings.knowledge_rate_limit, settings.rate_limit_window_seconds
+    )
+    if not result.allowed:
+        raise CodedHTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "Too many knowledge queries. Try again later.",
+            "rate_limited",
+            headers={"Retry-After": str(result.retry_after)},
+        )
+
+
+async def _reserve_daily_question(tenant_id: str) -> None:
+    if settings.ai_daily_question_limit <= 0:
+        return
+    from datetime import UTC, datetime
+
+    day = datetime.now(UTC).date().isoformat()
+    result = await request_rate_limiter.hit(
+        f"rate:ai-daily:{tenant_id}:{day}", settings.ai_daily_question_limit, 86400
+    )
+    if not result.allowed:
+        raise CodedHTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "The tenant daily AI question limit has been reached.",
+            "daily_limit",
+            headers={"Retry-After": str(result.retry_after)},
+        )
 
 
 async def _get_file(db: AsyncSession, current_user: TokenData, file_id: str) -> DocumentFile:
@@ -113,6 +157,15 @@ async def query_knowledge_base(
 
     A scope (chosen files, imports or batches, or a file named in the question) limits every path.
     """
+    await _enforce_knowledge_rate_limit(current_user.tenant_id)
+    model_reserved = False
+
+    async def reserve_model_request() -> None:
+        nonlocal model_reserved
+        if not model_reserved:
+            await _reserve_daily_question(current_user.tenant_id)
+            model_reserved = True
+
     arabic = is_arabic(req.query)
     scope = await resolve_scope(db, current_user.tenant_id, req.scope, req.query)
     jobs = scope.job_ids if scope is not None else None
@@ -124,9 +177,21 @@ async def query_knowledge_base(
         return answer
 
     if looks_like_summary(req.query):
-        summary = await summarize_documents(
-            db, current_user.tenant_id, arabic=arabic, file_ids=files, job_ids=jobs
-        )
+        try:
+            summary = await summarize_documents(
+                db,
+                current_user.tenant_id,
+                arabic=arabic,
+                file_ids=files,
+                job_ids=jobs,
+                before_model_call=reserve_model_request,
+            )
+        except GeminiQuotaError as exc:
+            raise CodedHTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "The language model daily quota is exhausted. Try again later.",
+                "llm_quota",
+            ) from exc
         if summary is not None:
             return scoped(
                 CitedAnswer(
@@ -153,7 +218,20 @@ async def query_knowledge_base(
                     note=early.note,
                 )
             )
-    exact = await try_structured_answer(db, current_user.tenant_id, req.query, job_ids=jobs)
+    try:
+        exact = await try_structured_answer(
+            db,
+            current_user.tenant_id,
+            req.query,
+            job_ids=jobs,
+            before_model_call=reserve_model_request,
+        )
+    except GeminiQuotaError as exc:
+        raise CodedHTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "The language model daily quota is exhausted. Try again later.",
+            "llm_quota",
+        ) from exc
     if exact is not None:
         return scoped(
             CitedAnswer(
@@ -177,6 +255,7 @@ async def query_knowledge_base(
                 note=record.note,
             )
         )
+    await reserve_model_request()
     try:
         chunks = await retriever.search(
             query=req.query,
@@ -187,21 +266,23 @@ async def query_knowledge_base(
             file_ids=files,
         )
     except (EmbeddingDimensionError, ValueError, RuntimeError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Search backend unavailable: {exc}",
+        raise CodedHTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            f"Search backend unavailable: {exc}",
+            error_code_for_model_error(exc),
         ) from exc
     try:
         answer = await synthesizer.answer_question(query=req.query, context_chunks=chunks)
     except (RuntimeError, httpx.HTTPError) as exc:
         # the language model is busy, out of quota or unreachable: say so instead of failing with a 500
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=(
+        raise CodedHTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            (
                 "نموذج اللغة غير متاح الآن (ضغط أو انتهاء الحصة). حاول مرة أخرى بعد قليل."
                 if arabic
                 else "The language model is unavailable right now (busy or out of quota). Try again shortly."
             ),
+            error_code_for_model_error(exc),
         ) from exc
     # Only warn when the question needs the whole table (counts, "all rows", ...) and exact SQL declined:
     # a plain lookup of one record is fully answered by its top matches and needs no caveat.
@@ -306,7 +387,11 @@ async def index_raw_text(
             publish=False,
         )
     except (EmbeddingDimensionError, ValueError, RuntimeError) as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        raise CodedHTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            str(exc),
+            error_code_for_model_error(exc),
+        ) from exc
     return IndexResponse(status="indexed", chunks=count, published=False)
 
 
@@ -356,7 +441,11 @@ async def index_document_file(
             publish=False,
         )
     except (EmbeddingDimensionError, ValueError, RuntimeError) as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        raise CodedHTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            str(exc),
+            error_code_for_model_error(exc),
+        ) from exc
     return IndexResponse(status="indexed", chunks=count, published=False)
 
 
@@ -376,7 +465,7 @@ async def publish_file_chunks(
         )
         .values(is_published=True)
     )
-    return IndexResponse(status="published", chunks=int(res.rowcount or 0), published=True)  # type: ignore[attr-defined]
+    return publication_result(int(res.rowcount or 0))  # type: ignore[attr-defined]
 
 
 @router.post("/files/{file_id}/unpublish", response_model=IndexResponse)

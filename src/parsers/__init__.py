@@ -6,11 +6,13 @@ spreadsheets, like import workers, do not pay several hundred MB of memory for i
 
 from typing import TYPE_CHECKING, Any
 
+from src.core.config import settings
 from src.parsers.base import BaseDocumentParser, ParsedDocument, ParsedSection, ParsedTable
 from src.parsers.excel_streamer import ExcelStreamParser
 
 if TYPE_CHECKING:
     from src.parsers.docling_parser import DoclingParser
+    from src.parsers.pypdf_parser import PypdfParser
 
 
 def get_parser_for_file(file_name: str) -> BaseDocumentParser:
@@ -18,6 +20,10 @@ def get_parser_for_file(file_name: str) -> BaseDocumentParser:
     ext = file_name.split(".")[-1].lower() if "." in file_name else ""
     if ext in ["xlsx", "xls", "csv"]:
         return ExcelStreamParser()
+    if settings.pdf_parser == "pypdf":
+        from src.parsers.pypdf_parser import PypdfParser
+
+        return PypdfParser()
     from src.parsers.docling_parser import DoclingParser
 
     return DoclingParser()
@@ -28,6 +34,10 @@ def __getattr__(name: str) -> Any:
         from src.parsers.docling_parser import DoclingParser
 
         return DoclingParser
+    if name == "PypdfParser":
+        from src.parsers.pypdf_parser import PypdfParser
+
+        return PypdfParser
     raise AttributeError(name)
 
 
@@ -37,6 +47,7 @@ __all__ = [
     "ParsedTable",
     "ParsedSection",
     "DoclingParser",
+    "PypdfParser",
     "ExcelStreamParser",
     "get_parser_for_file",
 ]

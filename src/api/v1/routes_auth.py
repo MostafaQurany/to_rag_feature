@@ -1,19 +1,23 @@
 """Authentication and Tenant Onboarding Router."""
 
+import hashlib
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, EmailStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.api_errors import CodedHTTPException
+from src.core.config import settings
 from src.core.database import get_admin_session
+from src.core.rate_limit import client_ip, request_rate_limiter
 from src.core.security import (
     TokenData,
     create_access_token,
     get_current_user,
-    hash_password,
-    verify_password,
+    hash_password_async,
+    verify_password_async,
 )
 from src.storage.models import Tenant, User
 
@@ -49,6 +53,8 @@ async def register_tenant(
     db: AsyncSession = Depends(get_admin_session),
 ) -> Any:
     """Register a new isolated company tenant and its primary administrator."""
+    if not settings.allow_registration:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Tenant registration is disabled.")
     # Check if slug exists
     res = await db.execute(select(Tenant).where(Tenant.slug == req.slug))
     if res.scalar_one_or_none():
@@ -63,7 +69,7 @@ async def register_tenant(
     await db.flush()
 
     # 2. Create Admin User
-    hashed_pwd = hash_password(req.admin_password)
+    hashed_pwd = await hash_password_async(req.admin_password)
     admin_user = User(
         tenant_id=tenant.id,
         email=req.admin_email,
@@ -96,9 +102,35 @@ async def register_tenant(
 @router.post("/login", response_model=AuthResponse)
 async def login(
     req: LoginRequest,
+    request: Request,
     db: AsyncSession = Depends(get_admin_session),
 ) -> Any:
     """Authenticate a user within their company tenant and issue JWT token."""
+    ip = client_ip(request)
+    key = hashlib.sha256(
+        f"{ip}\0{req.tenant_slug.casefold()}\0{req.email.casefold()}".encode()
+    ).hexdigest()
+    result = await request_rate_limiter.hit(
+        f"rate:login:{key}", settings.login_rate_limit, settings.rate_limit_window_seconds
+    )
+    if not result.allowed:
+        raise CodedHTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "Too many login attempts. Try again later.",
+            "rate_limited",
+            headers={"Retry-After": str(result.retry_after)},
+        )
+    ip_key = hashlib.sha256(ip.encode()).hexdigest()
+    ip_result = await request_rate_limiter.hit(
+        f"rate:login:ip:{ip_key}", settings.login_ip_rate_limit, settings.rate_limit_window_seconds
+    )
+    if not ip_result.allowed:
+        raise CodedHTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "Too many login attempts. Try again later.",
+            "rate_limited",
+            headers={"Retry-After": str(ip_result.retry_after)},
+        )
     # Find tenant
     tenant_res = await db.execute(select(Tenant).where(Tenant.slug == req.tenant_slug))
     tenant = tenant_res.scalar_one_or_none()
@@ -114,7 +146,9 @@ async def login(
         select(User).where(User.tenant_id == tenant.id, User.email == req.email)
     )
     user = user_res.scalar_one_or_none()
-    if not user or not user.is_active or not verify_password(req.password, user.hashed_password):
+    if not user or not user.is_active:
+        raise invalid
+    if not await verify_password_async(req.password, user.hashed_password):
         raise invalid
 
     token = create_access_token(

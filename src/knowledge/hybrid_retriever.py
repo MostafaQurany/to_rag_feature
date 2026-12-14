@@ -66,6 +66,17 @@ class HybridRetriever:
         query_vector = await embedder.embed_query(query)  # question-side task type where the model has one
         vec_literal = "[" + ",".join(repr(float(x)) for x in query_vector) + "]"
 
+        # Filtered HNSW search needs a larger candidate scan. pgvector >= 0.8 also supports iterative
+        # scans, which prevents tenant/publication filters from silently discarding nearest neighbours.
+        await db.execute(text(f"SET LOCAL hnsw.ef_search = {max(100, candidates * 4)}"))
+        vector_version = (
+            await db.execute(text("SELECT extversion FROM pg_extension WHERE extname = 'vector'"))
+        ).scalar_one_or_none()
+        if vector_version:
+            version = tuple(int(part) for part in re.findall(r"\d+", str(vector_version))[:2])
+            if version >= (0, 8):
+                await db.execute(text("SET LOCAL hnsw.iterative_scan = 'relaxed_order'"))
+
         base_params: dict[str, Any] = {
             "tenant_id": tenant_uuid,
             "only_published": only_published,

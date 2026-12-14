@@ -44,8 +44,12 @@ def _make_engine(url: str, pool_size: int, max_overflow: int) -> AsyncEngine:
     )
 
 
-engine = _make_engine(settings.database_url, pool_size=10, max_overflow=20)
-admin_engine = _make_engine(settings.migration_database_url, pool_size=2, max_overflow=3)
+engine = _make_engine(
+    settings.database_url,
+    pool_size=settings.db_pool_size,
+    max_overflow=settings.db_max_overflow,
+)
+admin_engine = _make_engine(settings.migration_database_url, pool_size=2, max_overflow=1)
 
 async_session_factory = async_sessionmaker(
     bind=engine,

@@ -14,7 +14,9 @@ COPY src ./src
 RUN pip install --extra-index-url https://download.pytorch.org/whl/cpu torch torchvision \
     && pip install .
 
-RUN useradd --create-home --uid 10001 app && mkdir -p /app/data/raw && chown -R app /app/data
+RUN useradd --create-home --uid 10001 app \
+    && mkdir -p /app/data/raw /home/app/.cache/docling /home/app/.cache/huggingface /home/app/.EasyOCR \
+    && chown -R app:app /app/data /home/app/.cache /home/app/.EasyOCR
 USER app
 
 EXPOSE 8000

@@ -1,6 +1,6 @@
 """Finance normalisers: national ID, mobile, statuses. Unknown values are reported, never guessed."""
 
-from src.finance.normalize import check, national_id_facts
+from src.finance.normalize import canonical_value, check, national_id_facts
 from src.schemas.registry import SchemaFieldDTO
 from src.validation.deterministic import deterministic_validator
 
@@ -33,6 +33,12 @@ def test_statuses_map_to_one_canonical_value() -> None:
     assert check("currency", "ج.م").value == "EGP"
     unknown = check("cheque_status", "حاجة غريبة")
     assert unknown.problem and unknown.error_type == "UNKNOWN_VALUE" and unknown.severity == "CRITICAL"
+
+
+def test_canonical_value_accepts_arabic_question_inflections_without_guessing() -> None:
+    assert canonical_value("contract_status", "المتأخرة") == "overdue"
+    assert canonical_value("contract_status", "متأخرين") == "overdue"
+    assert canonical_value("contract_status", "قريب") is None
 
 
 def test_loose_key_and_masking() -> None:

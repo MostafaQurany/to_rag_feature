@@ -1,6 +1,8 @@
 """Application configuration using Pydantic Settings."""
 
-from pydantic import Field
+from typing import Literal
+
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 
@@ -26,6 +28,8 @@ class Settings(BaseSettings):
         default="postgresql+asyncpg://postgres:postgrespassword@127.0.0.1:5434/rag_platform_db",
         alias="MIGRATION_DATABASE_URL",
     )
+    db_pool_size: int = Field(default=10, gt=0, alias="DB_POOL_SIZE")
+    db_max_overflow: int = Field(default=20, ge=0, alias="DB_MAX_OVERFLOW")
 
     # Security
     jwt_secret_key: str = Field(default=DEFAULT_JWT_SECRET, alias="JWT_SECRET_KEY")
@@ -34,6 +38,9 @@ class Settings(BaseSettings):
     cors_origins: str = Field(
         default="http://localhost:3000,http://127.0.0.1:3000", alias="CORS_ORIGINS"
     )
+    allow_registration: bool | None = Field(default=None, alias="ALLOW_REGISTRATION")
+    enable_docs: bool = Field(default=False, alias="ENABLE_DOCS")
+    trust_proxy_headers: bool = Field(default=False, alias="TRUST_PROXY_HEADERS")
 
     # Storage
     storage_backend: str = Field(default="local", alias="STORAGE_BACKEND")
@@ -52,9 +59,20 @@ class Settings(BaseSettings):
     minio_secret_key: str = Field(default="minioadminpassword", alias="MINIO_SECRET_KEY")
     minio_bucket_name: str = Field(default="company-files", alias="MINIO_BUCKET_NAME")
     minio_secure: bool = Field(default=False, alias="MINIO_SECURE")
+    pdf_parser: Literal["docling", "pypdf"] = Field(default="docling", alias="PDF_PARSER")
+    pdf_max_pages: int = Field(default=200, alias="PDF_MAX_PAGES")
+    ocr_service_url: str = Field(default="", alias="OCR_SERVICE_URL")
+    ocr_max_pages: int = Field(default=10, gt=0, alias="OCR_MAX_PAGES")
+    ocr_timeout_s: float = Field(default=180, gt=0, alias="OCR_TIMEOUT_S")
+    ocr_min_chars: int = Field(default=20, gt=0, alias="OCR_MIN_CHARS")
 
     # Redis & Tasks
     redis_url: str = Field(default="redis://127.0.0.1:6380/0", alias="REDIS_URL")
+    rate_limit_window_seconds: int = Field(default=60, alias="RATE_LIMIT_WINDOW_SECONDS")
+    login_rate_limit: int = Field(default=10, alias="LOGIN_RATE_LIMIT")
+    login_ip_rate_limit: int = Field(default=60, alias="LOGIN_IP_RATE_LIMIT")
+    knowledge_rate_limit: int = Field(default=30, alias="KNOWLEDGE_RATE_LIMIT")
+    rate_limit_redis_timeout_s: float = Field(default=0.2, alias="RATE_LIMIT_REDIS_TIMEOUT_S")
     task_executor: str = Field(default="fastapi_background", alias="TASK_EXECUTOR")  # or "celery"
     db_null_pool: bool = Field(default=False, alias="DB_NULL_POOL")
 
@@ -70,6 +88,8 @@ class Settings(BaseSettings):
     )
     gemini_read_timeout_s: float = Field(default=60.0, alias="GEMINI_READ_TIMEOUT_S")
     gemini_max_attempts: int = Field(default=4, alias="GEMINI_MAX_ATTEMPTS")
+    gemini_max_request_seconds: float = Field(default=45.0, alias="GEMINI_MAX_REQUEST_SECONDS")
+    gemini_model_cooldown_s: float = Field(default=3600.0, alias="GEMINI_MODEL_COOLDOWN_S")
     gemini_embed_batch: int = Field(default=100, alias="GEMINI_EMBED_BATCH")  # API limit per request
     # tried in order when LLM_MODEL stays overloaded (503) or out of quota (429) after its retries
     gemini_fallback_models: str = Field(default="", alias="GEMINI_FALLBACK_MODELS")
@@ -92,7 +112,13 @@ class Settings(BaseSettings):
 
     # Cost tracking
     enable_cost_tracking: bool = Field(default=True, alias="ENABLE_COST_TRACKING")
-    max_monthly_tenant_budget_usd: float = Field(default=50.0, alias="MAX_MONTHLY_TENANT_BUDGET_USD")
+    ai_daily_question_limit: int = Field(default=100, alias="AI_DAILY_QUESTION_LIMIT")
+
+    @model_validator(mode="after")
+    def apply_environment_defaults(self) -> "Settings":
+        if self.allow_registration is None:
+            self.allow_registration = self.app_env in ("development", "test")
+        return self
 
 
     @property
@@ -111,6 +137,14 @@ class Settings(BaseSettings):
             problems.append("DATABASE_URL must use the non-superuser app role, not 'postgres'")
         if self.embedding_provider == "mock":
             problems.append("EMBEDDING_PROVIDER=mock is not allowed outside development/test")
+        if make_url(self.database_url).password == "app_secure_password":
+            problems.append("default service credentials are not allowed for DATABASE_URL")
+        if make_url(self.migration_database_url).password == "postgrespassword":
+            problems.append("default service credentials are not allowed for MIGRATION_DATABASE_URL")
+        if self.storage_backend == "minio" and (
+            self.minio_access_key == "minioadmin" or self.minio_secret_key == "minioadminpassword"
+        ):
+            problems.append("default service credentials are not allowed for MinIO")
         if "gemini" in (self.llm_provider, self.embedding_provider) and not self.gemini_api_key:
             problems.append("GEMINI_API_KEY must be set when LLM_PROVIDER or EMBEDDING_PROVIDER is gemini")
         if "*" in self.cors_origin_list:

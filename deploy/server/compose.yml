@@ -1,0 +1,159 @@
+name: madar_ai
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    oom_score_adj: 500
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 0.75
+    pids_limit: 128
+    shm_size: 64m
+    command: ["postgres", "-c", "shared_buffers=128MB", "-c", "max_connections=20", "-c", "max_worker_processes=2", "-c", "max_parallel_workers=1", "-c", "max_parallel_workers_per_gather=1", "-c", "work_mem=4MB", "-c", "maintenance_work_mem=64MB"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: rag_platform_db
+      APP_USER_PASSWORD: ${APP_USER_PASSWORD:?set APP_USER_PASSWORD in .env}
+    volumes:
+      - db:/var/lib/postgresql/data
+      - ./init-db.sh:/docker-entrypoint-initdb.d/10-init-db.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d rag_platform_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    logging: &default_logging
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    oom_score_adj: 500
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.25
+    pids_limit: 64
+    command: ["redis-server", "--maxmemory", "96mb", "--maxmemory-policy", "noeviction", "--appendonly", "yes"]
+    volumes:
+      - redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    logging: *default_logging
+
+  s3:
+    image: chrislusf/seaweedfs:latest
+    restart: unless-stopped
+    oom_score_adj: 500
+    mem_limit: 384m
+    memswap_limit: 384m
+    cpus: 0.5
+    pids_limit: 128
+    user: "0:0"
+    command: ["server", "-s3", "-dir=/data", "-s3.port=8333", "-s3.config=/etc/seaweedfs/s3.json"]
+    volumes:
+      - s3:/data
+      - ./s3.config.json:/etc/seaweedfs/s3.json:ro
+    logging: *default_logging
+
+  api:
+    image: to_rag_app:madar
+    pull_policy: never
+    restart: unless-stopped
+    oom_score_adj: 500
+    mem_limit: 640m
+    memswap_limit: 640m
+    cpus: 0.75
+    pids_limit: 256
+    user: "10001:10001"
+    env_file: .env
+    environment: &app_env
+      APP_ENV: production
+      ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-false}
+      ENABLE_DOCS: ${ENABLE_DOCS:-false}
+      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-true}
+      LOGIN_RATE_LIMIT: ${LOGIN_RATE_LIMIT:-20}
+      LOGIN_IP_RATE_LIMIT: ${LOGIN_IP_RATE_LIMIT:-60}
+      KNOWLEDGE_RATE_LIMIT: ${KNOWLEDGE_RATE_LIMIT:-120}
+      JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-480}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-20}
+      MAX_UNCOMPRESSED_MB: ${MAX_UNCOMPRESSED_MB:-200}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-5}
+      AI_DAILY_QUESTION_LIMIT: ${AI_DAILY_QUESTION_LIMIT:-100}
+      GEMINI_MAX_REQUEST_SECONDS: ${GEMINI_MAX_REQUEST_SECONDS:-45}
+      GEMINI_MODEL_COOLDOWN_S: ${GEMINI_MODEL_COOLDOWN_S:-3600}
+      DATABASE_URL: postgresql+asyncpg://app_user:${APP_USER_PASSWORD:?set APP_USER_PASSWORD in .env}@postgres:5432/rag_platform_db
+      MIGRATION_DATABASE_URL: postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/rag_platform_db
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set JWT_SECRET_KEY in .env}
+      CORS_ORIGINS: ${CORS_ORIGINS:?set CORS_ORIGINS in .env}
+      REDIS_URL: redis://redis:6379/0
+      TASK_EXECUTOR: celery
+      STORAGE_BACKEND: minio
+      MINIO_ENDPOINT: s3:8333
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?set MINIO_ACCESS_KEY in .env}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?set MINIO_SECRET_KEY in .env}
+      LLM_PROVIDER: gemini
+      LLM_MODEL: ${LLM_MODEL:-gemini-3.8-flash}
+      EMBEDDING_PROVIDER: gemini
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-gemini-embedding-2}
+      EMBEDDING_DIMENSION: ${EMBEDDING_DIMENSION:-1024}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:?set GEMINI_API_KEY in .env}
+      GEMINI_FALLBACK_MODELS: ${GEMINI_FALLBACK_MODELS:-gemini-3.5-flash,gemini-4-hydrogen}
+      AUTO_INDEX_MAX_ROWS: ${AUTO_INDEX_MAX_ROWS:-5000}
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      HF_HOME: /home/app/.cache/huggingface
+    command: ["sh", "-c", "python -m src.storage.init_db && exec uvicorn src.main:app --host 0.0.0.0 --port 8000 --workers 1"]
+    ports: ["127.0.0.1:8000:8000"]
+    volumes:
+      - docling_cache:/home/app/.cache/docling
+      - huggingface_cache:/home/app/.cache/huggingface
+      - easyocr_cache:/home/app/.EasyOCR
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      s3: {condition: service_started}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+    logging: *default_logging
+
+  worker:
+    image: to_rag_app:madar
+    pull_policy: never
+    restart: unless-stopped
+    oom_score_adj: 800
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    cpus: 1.0
+    pids_limit: 256
+    user: "10001:10001"
+    env_file: .env
+    environment:
+      <<: *app_env
+      DB_NULL_POOL: "1"
+    command: ["celery", "-A", "src.workers.celery_app", "worker", "--loglevel=info", "-Q", "onboarding", "--concurrency=1", "--prefetch-multiplier=1", "--max-tasks-per-child=10", "--max-memory-per-child=900000"]
+    volumes:
+      - docling_cache:/home/app/.cache/docling
+      - huggingface_cache:/home/app/.cache/huggingface
+      - easyocr_cache:/home/app/.EasyOCR
+    depends_on:
+      api: {condition: service_healthy}
+    logging: *default_logging
+
+volumes:
+  db:
+  redis:
+  s3:
+  docling_cache:
+  huggingface_cache:
+  easyocr_cache:

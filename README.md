@@ -94,13 +94,18 @@ pytest tests                           # unit + integration (needs the database 
 ```
 
 Set `JWT_SECRET_KEY`, `DATABASE_URL` (app_user) and `MIGRATION_DATABASE_URL` (owner) in `.env`;
-outside `APP_ENV=development|test` the API refuses to start with default secrets, a superuser
-database URL, the mock embedding provider, or wildcard CORS.
+outside `APP_ENV=development|test` the API refuses to start with default service passwords, a superuser
+database URL, the mock embedding provider, or wildcard CORS. `ALLOW_REGISTRATION=false` and
+`ENABLE_DOCS=false` are the production defaults. `AI_DAILY_QUESTION_LIMIT` caps model-using questions
+per tenant per UTC day; set it to `0` for unlimited. `LOGIN_RATE_LIMIT` and `KNOWLEDGE_RATE_LIMIT`
+use Redis with an in-process fallback. The API does not trust `X-Forwarded-For` unless
+`TRUST_PROXY_HEADERS=true`.
+When enabled, the API uses the right-most `X-Forwarded-For` entry because the single trusted proxy appends it.
 
 Background work and storage (both verified end to end):
 
 ```powershell
-docker compose -f docker/docker-compose.yml up -d     # postgres, redis, s3 (SeaweedFS, S3 API on :9002)
+docker compose -f docker/docker-compose.yml up -d     # loopback: postgres 5434, redis 6380, s3 9002
 $env:TASK_EXECUTOR="celery"; $env:STORAGE_BACKEND="minio"; $env:MINIO_ENDPOINT="127.0.0.1:9002"
 celery -A src.workers.celery_app worker --pool=solo --loglevel=info -Q onboarding
 uvicorn src.main:app --port 8000

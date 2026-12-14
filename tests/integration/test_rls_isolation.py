@@ -9,6 +9,7 @@ from sqlalchemy.exc import DBAPIError
 
 from src.core.database import async_session_factory
 from src.main import app
+from src.storage.init_db import TENANT_ID_TABLES
 
 
 async def _register(client: AsyncClient, tag: str) -> dict:
@@ -96,3 +97,27 @@ async def test_tenant_context_survives_commit() -> None:
         second = (await session.execute(text("SELECT current_setting('app.current_tenant_id', true)"))).scalar_one()
     assert first == a["tenant_id"]
     assert second == a["tenant_id"]
+
+
+@pytest.mark.asyncio
+async def test_all_tenant_tables_have_rls_policy_and_hide_rows_without_context() -> None:
+    tables = [*TENANT_ID_TABLES, "tenants", "schema_fields"]
+    async with async_session_factory() as session:
+        for table in tables:
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT c.relrowsecurity, EXISTS ("
+                        "SELECT 1 FROM pg_policies p "
+                        "WHERE p.schemaname = 'public' AND p.tablename = c.relname "
+                        "AND p.policyname = 'tenant_isolation') "
+                        "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE n.nspname = 'public' AND c.relname = :table"
+                    ),
+                    {"table": table},
+                )
+            ).one()
+            assert row[0] is True, table
+            assert row[1] is True, table
+            count = int((await session.execute(text(f"SELECT count(*) FROM {table}"))).scalar_one())
+            assert count == 0, table

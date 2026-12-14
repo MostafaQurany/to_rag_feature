@@ -32,11 +32,17 @@ OOXML_REQUIRED_ENTRY = {
     "docx": "word/document.xml",
 }
 
-MAX_FILE_SIZE_BYTES = settings.max_upload_mb * 1024 * 1024  # MAX_UPLOAD_MB (default 1 GB)
-MAX_UNCOMPRESSED_BYTES = settings.max_uncompressed_mb * 1024 * 1024  # decompression-bomb guard
 MAX_ZIP_ENTRIES = 10_000
 MAX_COMPRESSION_RATIO = 200
 CHUNK_SIZE = 1024 * 1024
+
+
+def _max_file_size_bytes() -> int:
+    return settings.max_upload_mb * 1024 * 1024
+
+
+def _max_uncompressed_bytes() -> int:
+    return settings.max_uncompressed_mb * 1024 * 1024
 
 
 def _bad_request(detail: str) -> HTTPException:
@@ -138,7 +144,7 @@ class SecureFileStore:
                     raise _bad_request("Archive rejected: too many entries")
                 total = sum(i.file_size for i in infos)
                 compressed = max(sum(i.compress_size for i in infos), 1)
-                if total > MAX_UNCOMPRESSED_BYTES or total / compressed > MAX_COMPRESSION_RATIO:
+                if total > _max_uncompressed_bytes() or total / compressed > MAX_COMPRESSION_RATIO:
                     raise _bad_request("Archive rejected: decompression bomb suspected")
                 if required not in {i.filename for i in infos}:
                     raise _bad_request(
@@ -177,12 +183,13 @@ class SecureFileStore:
                 chunk = first
                 while chunk:
                     size += len(chunk)
-                    if size > MAX_FILE_SIZE_BYTES:
+                    max_file_size = _max_file_size_bytes()
+                    if size > max_file_size:
                         raise HTTPException(
                             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                             detail=(
                                 "File exceeds maximum allowed size "
-                                f"({MAX_FILE_SIZE_BYTES // (1024 * 1024)}MB)"
+                                f"({max_file_size // (1024 * 1024)}MB)"
                             ),
                         )
                     digest.update(chunk)

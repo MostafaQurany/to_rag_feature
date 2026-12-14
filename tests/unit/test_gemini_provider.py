@@ -93,6 +93,49 @@ async def test_rate_limit_is_retried_and_bad_request_is_not(fake: Any) -> None:
 
 
 @pytest.mark.asyncio
+async def test_daily_quota_body_is_not_retried_but_per_minute_is(fake: Any) -> None:
+    gemini_client.reset_exhausted_models()
+    daily_message = (
+        "You exceeded your current quota, please check your plan and billing details. For more information "
+        "on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, "
+        "head to: https://ai.dev/rate-limit. \n* Quota exceeded for metric: "
+        "generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: "
+        "gemini-3.6-flash, description: Generate content requests per day limit exceeded on Free Tier. See "
+        "https://aistudio.google.com/docs/rate-limits.\nPlease retry ..."
+    )
+    replies = iter(
+        [
+            httpx.Response(
+                429,
+                json={
+                    "error": {
+                        "message": daily_message,
+                        "details": [{"quotaId": "GenerateRequestsPerDayPerProject"}],
+                    }
+                },
+            )
+        ]
+    )
+    seen = fake(lambda req: next(replies))
+    with pytest.raises(gemini_client.GeminiQuotaError):
+        await GeminiProvider(model="daily", fallbacks=[]).generate("q")
+    assert len(seen) == 1
+
+    replies = iter(
+        [
+            httpx.Response(
+                429,
+                json={"error": {"message": "Quota exceeded for requests per minute limit."}},
+            ),
+            _reply("fine"),
+        ]
+    )
+    seen = fake(lambda req: next(replies))
+    assert (await GeminiProvider(model="minute", fallbacks=[]).generate("q")).content == "fine"
+    assert len(seen) == 2
+
+
+@pytest.mark.asyncio
 async def test_overloaded_model_falls_back_to_the_next(fake: Any) -> None:
     def handler(req: httpx.Request) -> httpx.Response:
         if "/models/busy:" in req.url.path:

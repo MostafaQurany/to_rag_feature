@@ -103,6 +103,20 @@ _LOOKUP: dict[str, dict[str, str]] = {
 }
 
 
+def canonical_value(kind: str, value: object) -> str | None:
+    """Return canonical value for a known spelling, including common Arabic inflections."""
+    folded = _fold(str(value))
+    canon = _LOOKUP[kind].get(folded)
+    if canon is not None:
+        return canon
+    for suffix in ("ه", "ين", "ات"):
+        if folded.endswith(suffix):
+            canon = _LOOKUP[kind].get(folded[: -len(suffix)])
+            if canon is not None:
+                return canon
+    return None
+
+
 @dataclass
 class Checked:
     value: str | None

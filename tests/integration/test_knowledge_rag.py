@@ -103,6 +103,18 @@ async def test_publication_gate_citations_and_isolation() -> None:
 
 
 @pytest.mark.asyncio
+async def test_publishing_an_unindexed_file_returns_conflict() -> None:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        tenant = await _register(client, "empty-publish")
+        file_id = await _upload_pdf(client, tenant, "empty.pdf")
+        response = await client.post(
+            f"/api/v1/knowledge/files/{file_id}/publish", headers=tenant["headers"]
+        )
+    assert response.status_code == 409
+    assert response.json()["detail"].startswith("No chunks exist")
+
+
+@pytest.mark.asyncio
 async def test_search_ignores_chunks_from_other_embedding_models_and_delete_cascades() -> None:
     synthesizer.llm = MockLLMProvider("answer [f.pdf]")
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:

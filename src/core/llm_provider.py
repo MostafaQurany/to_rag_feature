@@ -1,5 +1,6 @@
 """Pluggable model provider: Ollama (local GPU), Google Gemini (API, no GPU needed), and Mock."""
 
+import asyncio
 import json
 import logging
 from abc import ABC, abstractmethod
@@ -8,7 +9,15 @@ from typing import Any
 from pydantic import BaseModel
 
 from src.core.config import settings
-from src.core.gemini_client import GeminiError, GeminiTransientError, gemini_call
+from src.core.gemini_client import (
+    GeminiError,
+    GeminiQuotaError,
+    GeminiTimeoutError,
+    GeminiTransientError,
+    gemini_call,
+    mark_model_exhausted,
+    model_is_exhausted,
+)
 from src.core.ollama_client import ollama_post, unload_model
 
 logger = logging.getLogger(__name__)
@@ -103,15 +112,30 @@ class GeminiProvider(BaseLLMProvider):
         temperature: float = 0.0,
     ) -> LLMResponse:
         """The primary model; when it stays overloaded or out of quota, the next fallback model."""
-        models = [self.model, *self.fallbacks]
-        for i, model in enumerate(models):
-            try:
-                return await self._generate(model, prompt, system_prompt, json_schema, temperature)
-            except GeminiTransientError:
-                if i == len(models) - 1:
-                    raise
-                logger.warning("Gemini model %s unavailable after retries; trying %s", model, models[i + 1])
-        raise AssertionError("unreachable")  # pragma: no cover
+        async def generate_from_models() -> LLMResponse:
+            models = [self.model, *self.fallbacks]
+            available = [model for model in models if not model_is_exhausted(model)]
+            if not available:
+                raise GeminiQuotaError(429, "All configured Gemini models are exhausted for the cooldown period", None)
+            for i, model in enumerate(available):
+                try:
+                    return await self._generate(model, prompt, system_prompt, json_schema, temperature)
+                except GeminiQuotaError:
+                    mark_model_exhausted(model)
+                    if i == len(available) - 1:
+                        raise
+                    logger.warning("Gemini model %s is out of daily quota; trying %s", model, available[i + 1])
+                except GeminiTransientError:
+                    if i == len(available) - 1:
+                        raise
+                    logger.warning("Gemini model %s unavailable after retries; trying %s", model, available[i + 1])
+            raise AssertionError("unreachable")  # pragma: no cover
+
+        try:
+            async with asyncio.timeout(settings.gemini_max_request_seconds):
+                return await generate_from_models()
+        except TimeoutError as exc:
+            raise GeminiTimeoutError("Gemini request exceeded its time budget") from exc
 
     async def _generate(
         self,

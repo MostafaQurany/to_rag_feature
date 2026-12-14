@@ -100,6 +100,9 @@ async def init_database() -> None:
             "DROP INDEX IF EXISTS idx_entities_fts;",
             "CREATE INDEX IF NOT EXISTS idx_entities_attrs ON entities USING GIN (attributes jsonb_path_ops);",
             "CREATE INDEX IF NOT EXISTS idx_chunks_entity ON document_chunks ((provenance->>'entity_id'));",
+            # Retriever orders by cosine distance (`<=>`), so use the matching HNSW operator class.
+            "CREATE INDEX IF NOT EXISTS idx_chunks_embedding_hnsw "
+            "ON document_chunks USING hnsw (embedding vector_cosine_ops);",
             # entities committed before these columns existed keep their link through the provenance
             "UPDATE entities SET import_job_id = (provenance_summary->>'import_job_id')::uuid "
             "WHERE import_job_id IS NULL AND provenance_summary->>'import_job_id' IS NOT NULL;",

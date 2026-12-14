@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
@@ -22,7 +23,9 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from src.core.gemini_client import GeminiQuotaError
 from src.core.llm_provider import BaseLLMProvider, get_llm_provider
+from src.finance.normalize import CANONICAL, canonical_value
 from src.storage.models import Entity, MappingMemory, SchemaDefinition
 
 MAX_LIST_ROWS = 20
@@ -73,7 +76,8 @@ class StructuredAnswer(BaseModel):
     note: str | None = None
 
 
-# schema name -> {"ids": [schema ids of every version], "fields": {field_name: data_type}}
+# schema name -> {"ids": [schema ids of every version], "fields": {field_name: data_type},
+#                 "semantic_types": {field_name: semantic_type}}
 Catalog = dict[str, dict[str, Any]]
 
 def _planner_schema(catalog: Catalog) -> dict[str, Any]:
@@ -161,12 +165,13 @@ async def load_catalog(db: AsyncSession, tenant_id: str) -> Catalog:
     catalog: Catalog = {}
     by_id: dict[uuid.UUID, str] = {}
     for sd in sorted(rows, key=lambda s: s.version):
-        entry = catalog.setdefault(sd.name, {"ids": [], "fields": {}, "labels": {}})
+        entry = catalog.setdefault(sd.name, {"ids": [], "fields": {}, "semantic_types": {}, "labels": {}})
         entry["ids"].append(sd.id)
         by_id[sd.id] = sd.name
-        # the newest version wins for a field's type
+        # the newest version wins for a field's type and semantic type
         for f in sd.fields:
             entry["fields"][f.field_name] = f.data_type.upper()
+            entry["semantic_types"][f.field_name] = f.semantic_type
     # labels: the spreadsheet headers confirmed for each field (mapping memory), e.g. amount <- "المبلغ"
     memories = (
         await db.execute(
@@ -345,7 +350,9 @@ def _conditions(
         conds.append(Entity.import_job_id.in_(job_ids))  # the files / imports the question is scoped to
     for flt in spec.filters:
         col = _column(flt.field, fields[flt.field])
-        value = _coerce(flt.value, fields[flt.field])
+        semantic_type = entry.get("semantic_types", {}).get(flt.field)
+        raw_value = canonical_value(semantic_type, flt.value) if semantic_type in CANONICAL else None
+        value = _coerce(raw_value if raw_value is not None else flt.value, fields[flt.field])
         if flt.op == "=":
             conds.append(col == value)
         elif flt.op == "!=":
@@ -358,6 +365,8 @@ def _conditions(
             conds.append(col < value)
         elif flt.op == "<=":
             conds.append(col <= value)
+        elif raw_value is not None:
+            conds.append(col == value)
         else:
             escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             conds.append(col.ilike(f"%{escaped}%", escape="\\"))
@@ -656,13 +665,18 @@ async def try_structured_answer(
     question: str,
     llm: BaseLLMProvider | None = None,
     job_ids: list[uuid.UUID] | None = None,
+    before_model_call: Callable[[], Awaitable[None]] | None = None,
 ) -> StructuredAnswer | None:
     """Return an exact answer, or None so the caller falls back to document retrieval."""
     catalog = await load_catalog(db, tenant_id)
     if not catalog or not (looks_analytical(question) or mentions_catalog(question, catalog)):
         return None
     try:
+        if before_model_call is not None:
+            await before_model_call()
         spec = await plan_query(question, catalog, llm)
+    except GeminiQuotaError:
+        raise
     except (RuntimeError, httpx.HTTPError):
         return None  # planner model busy / unreachable: the question goes on to lookup and search
     if spec is None:

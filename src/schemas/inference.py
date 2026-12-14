@@ -30,15 +30,17 @@ def slug_field_name(header: str, taken: set[str], position: int) -> str:
 
 
 TYPE_SHARE_MIN = 0.95  # a type is proposed when the validator accepts this share of the sampled values
+_ISO_DATE_SHAPE = re.compile(r"^\d{4}-\d{1,2}-\d{1,2}$")
+_DAY_FIRST_DATE_SHAPE = re.compile(r"^\d{1,2}([/.\-])\d{1,2}\1\d{4}$")
 
 
 def infer_type_report(values: list[str]) -> tuple[str, int | None, int | None, str | None]:
     """(data_type, precision, scale, note) decided by the same validator that will check the rows.
 
     The sample should be spread over the file (start, middle, end), not its first rows. A type is chosen
-    when the validator accepts at least 95% of the non-empty sampled values, so a column that is numbers
-    except for a few typos stays numeric and only those rows are flagged; the note says how many. A column
-    with leading-zero codes ("007") stays text so the zeros are never lost.
+    when the validator accepts at least 95% of the non-empty sampled values, except date-shaped invalid
+    values count toward the date candidate when valid dates reach 60%; only those rows are flagged. A
+    column with leading-zero codes ("007") stays text so the zeros are never lost.
     """
     from src.schemas.registry import SchemaFieldDTO  # local: registry imports the storage layer
     from src.validation.deterministic import deterministic_validator
@@ -65,6 +67,20 @@ def infer_type_report(values: list[str]) -> tuple[str, int | None, int | None, s
         candidates.append(("BOOLEAN", None, None))
     candidates += [("DATE", None, None), ("INTEGER", None, None), ("NUMERIC", 18, 4)]
     counts = [(c, accepted(*c)) for c in candidates]
+    date_field = SchemaFieldDTO(field_name="x", data_type="DATE")
+    valid_dates = 0
+    impossible_dates = 0
+    for value in vals:
+        _, errors = deterministic_validator.validate_field(0, date_field, value)
+        if not any(e.severity == "CRITICAL" for e in errors):
+            valid_dates += 1
+        elif _ISO_DATE_SHAPE.fullmatch(value) or _DAY_FIRST_DATE_SHAPE.fullmatch(value):
+            impossible_dates += 1
+    if valid_dates / n >= 0.6 and (valid_dates + impossible_dates) / n >= TYPE_SHARE_MIN:
+        note = None if impossible_dates == 0 else (
+            f"{impossible_dates} of {n} sampled values are not valid date: those rows will be flagged"
+        )
+        return "DATE", None, None, note
     top = max(ok for _, ok in counts)
     # the narrowest type that accepts as many values as any other (1, 2, 300.5 -> numeric, not integer)
     (data_type, precision, scale), ok = next((c, ok) for c, ok in counts if ok == top)
